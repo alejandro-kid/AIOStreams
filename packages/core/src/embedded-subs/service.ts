@@ -193,7 +193,13 @@ function fileHeader(
     });
 }
 
-/** Numbers of the extractable tracks, from the cache or one shared index read. */
+/** No track can be extracted; thrown only so the cache doesn't keep it. */
+class NothingExtractable extends Error {}
+
+/**
+ * Numbers of the extractable tracks, from the cache or one shared index read. An
+ * empty result is not kept: a bad response would hide the file's subtitles.
+ */
 function extractableTracks(
   id: string,
   reader: RangeReader,
@@ -205,9 +211,15 @@ function extractableTracks(
       extractableTextTracks(reader, header),
       'the file index could not be read'
     );
+    if (tracks.length === 0) throw new NothingExtractable();
     return tracks.map((t) => t.number);
   };
-  return deps.extractable.fetch(id, () => deps.headerLimit(read));
+  return deps.extractable
+    .fetch(id, () => deps.headerLimit(read))
+    .catch((e: unknown) => {
+      if (e instanceof NothingExtractable) return [];
+      throw e;
+    });
 }
 
 export interface EmbeddedTracks {
@@ -232,7 +244,6 @@ export async function listEmbeddedTracks(
     const reader = deps.openReader(direct);
     const header = await fileHeader(id, reader, deps);
     const tracks = textTracks(header);
-    // Nothing to look up, and an empty header must leave nothing cached
     if (tracks.length === 0) return { tracks, extractable: [] };
     return {
       tracks,

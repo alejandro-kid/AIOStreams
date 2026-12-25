@@ -150,6 +150,11 @@ export function elementBody(header: Uint8Array): {
   return { headerLength: id.length + size.length, size: size.value };
 }
 
+/** Whether the element starting at byte 0 is the Cues. */
+export function isCuesElement(header: Uint8Array): boolean {
+  return readVint(header, 0, true)?.value === ID.cues;
+}
+
 /** Locates the Segment and its SeekHead entries from the first bytes of the file. */
 export function readSegmentLayout(head: Uint8Array): {
   segmentStart: number;
@@ -272,13 +277,15 @@ export function parseTracks(body: Uint8Array): MkvTrack[] {
   return tracks;
 }
 
-/** Cue entries for one track; entries without CueRelativePosition are skipped. */
-export function parseCues(
+/**
+ * Cue entries by track number, in one pass; entries without CueRelativePosition
+ * are skipped.
+ */
+export function cuesByTrack(
   body: Uint8Array,
-  trackNumber: number,
   timecodeScaleNs: number
-): CueRef[] {
-  const refs: CueRef[] = [];
+): Map<number, CueRef[]> {
+  const byTrack = new Map<number, CueRef[]>();
   for (const point of children(body, 0)) {
     if (point.id !== ID.cuePoint) continue;
     let cueTime = 0;
@@ -299,10 +306,12 @@ export function parseCues(
           relativePosition = uint(body, f);
       }
       if (
-        track === trackNumber &&
+        track !== undefined &&
         clusterPosition !== undefined &&
         relativePosition !== undefined
       ) {
+        let refs = byTrack.get(track);
+        if (!refs) byTrack.set(track, (refs = []));
         refs.push({
           timeMs: ticksToMs(cueTime, timecodeScaleNs),
           clusterPosition,
@@ -311,7 +320,16 @@ export function parseCues(
       }
     }
   }
-  return refs;
+  return byTrack;
+}
+
+/** Cue entries for one track. */
+export function parseCues(
+  body: Uint8Array,
+  trackNumber: number,
+  timecodeScaleNs: number
+): CueRef[] {
+  return cuesByTrack(body, timecodeScaleNs).get(trackNumber) ?? [];
 }
 
 /** Block payload after the track vint, 16-bit timecode and flags byte. */

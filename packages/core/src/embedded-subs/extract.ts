@@ -8,8 +8,10 @@ import {
 } from './domain.js';
 import { decodeFrame } from './frame-encoding.js';
 import {
+  cuesByTrack,
   elementBody,
   findBlock,
+  isCuesElement,
   parseCues,
   parseInfo,
   parseTracks,
@@ -52,20 +54,33 @@ export interface MkvHeader {
 
 export type TrackSelector = { iso6392: string } | { track: number };
 
-/** Body of the element at `position`: one 16-byte header read, then one body read. */
+/**
+ * The element at `position`: one 16-byte header read, then one body read. No
+ * `size` when the header can't be parsed; no `body` then, or when it is too big.
+ */
+async function readElement(
+  reader: RangeReader,
+  position: number
+): Promise<{ header: Uint8Array; size?: number; body?: Uint8Array }> {
+  const header = await reader.read(position, ELEMENT_HEADER_BYTES);
+  let element: { headerLength: number; size: number };
+  try {
+    element = elementBody(header);
+  } catch {
+    return { header };
+  }
+  const { headerLength, size } = element;
+  if (size > MAX_INDEX_ELEMENT_BYTES) return { header, size };
+  const body = await reader.read(position + headerLength, size);
+  return { header, size, body };
+}
+
+/** Body of the element at `position`, as it arrived: it may be cut short. */
 async function readElementBody(
   reader: RangeReader,
   position: number
 ): Promise<Uint8Array | undefined> {
-  const header = await reader.read(position, ELEMENT_HEADER_BYTES);
-  let body: { headerLength: number; size: number };
-  try {
-    body = elementBody(header);
-  } catch {
-    return undefined;
-  }
-  if (body.size > MAX_INDEX_ELEMENT_BYTES) return undefined;
-  return reader.read(position + body.headerLength, body.size);
+  return (await readElement(reader, position)).body;
 }
 
 /** Body of the element at `position` if `head` holds all of it. */
@@ -129,30 +144,53 @@ export function textTracks(header: MkvHeader): MkvTrack[] {
 /** Why a track is refused before any of its lines is read. */
 type Refusal = 'unsupported-encoding' | 'incomplete-index';
 
-/** Body of the file's Cues; undefined when it has none or they can't be parsed. */
-async function readCuesBody(
+/**
+ * Cue entries of one track, from whatever bytes arrive. None when the file has no
+ * Cues, or their element header can't be parsed or claims too big a body.
+ */
+async function readTrackCues(
   reader: RangeReader,
-  { segmentStart, cuesPosition }: MkvHeader
-): Promise<Uint8Array | undefined> {
-  return cuesPosition === undefined
-    ? undefined
-    : readElementBody(reader, segmentStart + cuesPosition);
+  { segmentStart, cuesPosition, timecodeScaleNs }: MkvHeader,
+  trackNumber: number
+): Promise<CueRef[]> {
+  if (cuesPosition === undefined) return [];
+  const body = await readElementBody(reader, segmentStart + cuesPosition);
+  return body ? parseCues(body, trackNumber, timecodeScaleNs) : [];
+}
+
+/**
+ * Cue entries of every track. Empty when the file has no Cues or their body is too
+ * big. Rejects when what arrives isn't a whole Cues element, since a listing is
+ * cached and must not come from a bad response.
+ */
+async function readAllCues(
+  reader: RangeReader,
+  { segmentStart, cuesPosition, timecodeScaleNs }: MkvHeader
+): Promise<Map<number, CueRef[]>> {
+  if (cuesPosition === undefined) return new Map();
+  const { header, size, body } = await readElement(
+    reader,
+    segmentStart + cuesPosition
+  );
+  const isWhole = size !== undefined && (!body || body.length >= size);
+  if (!isCuesElement(header) || !isWhole) {
+    throw new Error('The Cues element did not arrive whole');
+  }
+  return body ? cuesByTrack(body, timecodeScaleNs) : new Map();
 }
 
 /**
  * Where the lines of `track` are, or why it is refused. Listing and extraction
- * both decide here, so a listed track is never refused up front. `cuesBody` is
- * asked for only when the header doesn't settle it.
+ * both decide here, so a listed track is never refused up front. `readCues` is
+ * called only when the header doesn't settle it.
  */
 async function trackCues(
   header: MkvHeader,
   track: MkvTrack,
-  cuesBody: () => Promise<Uint8Array | undefined>
+  readCues: () => Promise<CueRef[]>
 ): Promise<CueRef[] | Refusal> {
   if (track.encoding?.kind === 'unsupported') return 'unsupported-encoding';
-  const body = await cuesBody();
-  if (!body) return 'incomplete-index';
-  const cues = parseCues(body, track.number, header.timecodeScaleNs);
+  const cues = await readCues();
   return isCueIndexComplete(cues.length, header.durationMs)
     ? cues
     : 'incomplete-index';
@@ -163,11 +201,13 @@ export async function extractableTextTracks(
   reader: RangeReader,
   header: MkvHeader
 ): Promise<MkvTrack[]> {
-  let body: Promise<Uint8Array | undefined> | undefined;
-  const cuesBody = () => (body ??= readCuesBody(reader, header));
+  let allCues: Promise<Map<number, CueRef[]>> | undefined;
   const extractable: MkvTrack[] = [];
   for (const track of textTracks(header)) {
-    const cues = await trackCues(header, track, cuesBody);
+    const cues = await trackCues(header, track, async () => {
+      allCues ??= readAllCues(reader, header);
+      return (await allCues).get(track.number) ?? [];
+    });
     if (typeof cues !== 'string') extractable.push(track);
   }
   return extractable;
@@ -192,7 +232,9 @@ export async function extractEmbeddedSubtitle(
   const duration = mkv.durationMs !== undefined && {
     durationMs: mkv.durationMs,
   };
-  const cues = await trackCues(mkv, track, () => readCuesBody(reader, mkv));
+  const cues = await trackCues(mkv, track, () =>
+    readTrackCues(reader, mkv, track.number)
+  );
   if (typeof cues === 'string') return { kind: cues, ...duration };
 
   const blocks: { timeMs: number; durationMs?: number; text: string }[] = [];

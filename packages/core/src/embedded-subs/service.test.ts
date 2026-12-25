@@ -9,6 +9,7 @@ import { DiskBackedCache } from '../utils/index.js';
 import { messageSrt, noticeSrt } from './domain.js';
 import {
   extractEmbeddedSubtitle,
+  readHeader,
   type MkvHeader,
   type RangeReader,
 } from './extract.js';
@@ -859,6 +860,69 @@ describe('listEmbeddedTracks', () => {
     assert.equal(deps.opened.length, 2);
     const { extractable } = await listEmbeddedTracks('CUES5', deps);
     assert.deepEqual(extractable, [2, 3]);
+  });
+
+  it('aBadCuesResponseIsRejectedAndNotCached', async () => {
+    const page = new TextEncoder().encode('<html>Try again later</html>');
+    // What each read past the head answers instead of `bytes`
+    const responses: Record<string, (bytes: Uint8Array) => Uint8Array> = {
+      HTML: () => page,
+      EMPTY: () => new Uint8Array(0),
+      // The 16-byte element header arrives, its body doesn't
+      EMPTYBODY: (bytes) => (bytes.length === 16 ? bytes : new Uint8Array(0)),
+      TRUNCATED: (bytes) =>
+        bytes.length === 16 ? bytes : bytes.slice(0, bytes.length / 2),
+    };
+    for (const [name, respond] of Object.entries(responses)) {
+      let healthy = false;
+      const deps = testDeps({
+        reader: () => {
+          const fixture = fixtureReader();
+          return {
+            async read(start, length) {
+              const bytes = await fixture.read(start, length);
+              return healthy || start === 0 ? bytes : respond(bytes);
+            },
+          };
+        },
+      });
+      await assert.rejects(
+        listEmbeddedTracks(`BAD-${name}`, deps),
+        (e) =>
+          e instanceof EmbeddedSubsError &&
+          e.code === 'SOURCE_UNAVAILABLE' &&
+          e.cause === undefined,
+        name
+      );
+      healthy = true;
+      const { extractable } = await listEmbeddedTracks(`BAD-${name}`, deps);
+      assert.deepEqual(extractable, [2, 3], name);
+    }
+  });
+
+  it('nothingExtractableIsSharedButNotKept', async () => {
+    let reads = 0;
+    // Two hours long, so the fixture's few cues are a sparse index
+    const header = {
+      ...(await readHeader(fixtureReader())),
+      durationMs: 7_200_000,
+    };
+    const deps = testDeps({
+      headers: { fetch: async () => header },
+      reader: () => fixtureReader(async () => void reads++),
+    });
+    const listings = await Promise.all([
+      listEmbeddedTracks('CUES6', deps),
+      listEmbeddedTracks('CUES6', deps),
+    ]);
+    for (const { tracks, extractable } of listings) {
+      assert.equal(tracks.length, 2);
+      assert.deepEqual(extractable, []);
+    }
+    // The header and body of Cues, once
+    assert.equal(reads, 2);
+    await listEmbeddedTracks('CUES6', deps);
+    assert.equal(reads, 4);
   });
 
   it('aTargetThatIsNotOnRealDebridIsRejected', async () => {

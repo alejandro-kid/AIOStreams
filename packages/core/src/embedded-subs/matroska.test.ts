@@ -5,6 +5,7 @@ import { fileURLToPath } from 'node:url';
 import { deflateSync } from 'node:zlib';
 import { decodeFrame } from './frame-encoding.js';
 import {
+  cuesByTrack,
   elementBody,
   findBlock,
   parseCues,
@@ -81,6 +82,22 @@ describe('matroska reader', () => {
         [32314, 2633],
       ]
     );
+  });
+
+  it('cuesByTrackGroupsWhatParseCuesGivesPerTrack', () => {
+    const { cuesBody, info, tracks } = fixtureIndex();
+    const grouped = cuesByTrack(cuesBody, info.timecodeScaleNs);
+    assert.deepEqual(
+      grouped.get(2)!.map((c) => c.timeMs),
+      [1000, 5000, 12000]
+    );
+    assert.ok(grouped.get(3)!.length > 0);
+    for (const { number } of tracks) {
+      assert.deepEqual(
+        grouped.get(number) ?? [],
+        parseCues(cuesBody, number, info.timecodeScaleNs)
+      );
+    }
   });
 
   it('blocksOfSpanishTrack', () => {

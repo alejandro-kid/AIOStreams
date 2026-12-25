@@ -254,6 +254,26 @@ const oversizeCuesReader = () =>
     ]);
   });
 
+/** The fixture answering `replace(bytes)` to the read of the Cues body. */
+function cuesBodyReader(replace: (bytes: Uint8Array) => Uint8Array): Probe {
+  let isNext = false;
+  return memoryReader((_s, length, bytes) => {
+    if (isNext) {
+      isNext = false;
+      return replace(bytes);
+    }
+    isNext =
+      length === 16 && [0x1c, 0x53, 0xbb, 0x6b].every((b, i) => bytes[i] === b);
+    return bytes;
+  });
+}
+
+/** The fixture answering an error page to every read past the head. */
+const errorPageReader = () =>
+  memoryReader((start, _l, bytes) =>
+    start === 0 ? bytes : new Uint8Array(ascii('<html>Try again later</html>'))
+  );
+
 const extractableNumbers = async (reader: RangeReader) =>
   (await extractableTextTracks(reader, await readHeader(reader))).map(
     (t) => t.number
@@ -265,6 +285,24 @@ describe('extractEmbeddedSubtitle', () => {
     const out = await extractEmbeddedSubtitle(reader, { iso6392: 'spa' });
     assert.equal(out.kind, 'incomplete-index');
     assert.ok(reader.calls.every((c) => c.length <= 8 * 1024 * 1024));
+  });
+
+  it('aBadCuesResponseIsStillHandledAsBefore', async () => {
+    // Extraction uses the entries a cut index does hold; only a listing refuses it
+    const cut = await extractEmbeddedSubtitle(
+      cuesBodyReader((bytes) => bytes.slice(0, bytes.length - 1)),
+      { iso6392: 'spa' }
+    );
+    assert.equal(cut.kind, 'subtitles');
+    for (const reader of [
+      errorPageReader(),
+      cuesBodyReader(() => new Uint8Array(0)),
+    ]) {
+      const { kind } = await extractEmbeddedSubtitle(reader, {
+        iso6392: 'spa',
+      });
+      assert.equal(kind, 'incomplete-index');
+    }
   });
 
   it('extractsSpanishTrack', async () => {
@@ -453,7 +491,7 @@ describe('extractableTextTracks', () => {
     assert.deepEqual(await extractableNumbers(reader), []);
   });
 
-  it('aFileWhoseCuesCannotBeParsedHasNoExtractableTrack', async () => {
+  it('aFileWhoseCuesAreTooBigHasNoExtractableTrack', async () => {
     assert.deepEqual(await extractableNumbers(oversizeCuesReader()), []);
   });
 
@@ -462,6 +500,33 @@ describe('extractableTextTracks', () => {
       await extractableNumbers(memoryReader(withTwoHourDuration)),
       []
     );
+  });
+
+  it('aCuesElementThatDidNotArriveWholeIsAFailedRead', async () => {
+    const readers = [
+      errorPageReader(),
+      cuesBodyReader(() => new Uint8Array(0)),
+      cuesBodyReader((bytes) => bytes.slice(0, bytes.length - 1)),
+    ];
+    for (const reader of readers) {
+      await assert.rejects(extractableNumbers(reader), /Cues/);
+    }
+  });
+
+  it('theCuesBodyIsWalkedOnceForAllTracks', async () => {
+    // Each walk reads the first byte of the body once
+    let walks = 0;
+    const reader = cuesBodyReader(
+      (bytes) =>
+        new Proxy(bytes, {
+          get(target, key) {
+            if (key === '0') walks++;
+            return Reflect.get(target, key, target);
+          },
+        })
+    );
+    assert.deepEqual(await extractableNumbers(reader), [2, 3]);
+    assert.equal(walks, 1);
   });
 
   it('aFailedCuesReadPropagates', async () => {
@@ -490,6 +555,32 @@ describe('extractableTextTracks', () => {
           kind === 'unsupported-encoding' || kind === 'incomplete-index';
         assert.equal(listed.includes(track), !refused, `track ${track}`);
       }
+    }
+  });
+
+  it('listingAndExtractionByLanguageAgreeOnARefusedMainTrack', async () => {
+    // Track 1 is the main Spanish one, which the v1 URL extracts by language
+    const files = [
+      {
+        reader: zlibTracksFile([[deflated('A')], [deflated('B')]], [1]),
+        kind: 'unsupported-encoding',
+      },
+      {
+        reader: zlibTracksFile([[], [deflated('B')]]),
+        kind: 'incomplete-index',
+      },
+    ];
+    for (const { reader, kind } of files) {
+      assert.deepEqual(await extractableNumbers(reader), [2]);
+      const refused = { kind, durationMs: 1000 };
+      assert.deepEqual(
+        await extractEmbeddedSubtitle(reader, { iso6392: 'spa' }),
+        refused
+      );
+      assert.deepEqual(
+        await extractEmbeddedSubtitle(reader, { track: 1 }),
+        refused
+      );
     }
   });
 });
