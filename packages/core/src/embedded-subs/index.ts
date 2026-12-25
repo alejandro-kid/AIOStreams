@@ -17,4 +17,5 @@ export {
   rememberEmbeddedStreams,
   prewarmEmbeddedSubtitles,
 } from './inject.js';
+export { embeddedSubtitlesOfOpenedStream } from './opened.js';
 export { messageSrt, LOAD_FAILED_MESSAGE } from './domain.js';

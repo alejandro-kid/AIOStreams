@@ -26,6 +26,7 @@ import type { ServiceWrapServiceTiming } from './serviceWrapper.js';
 import type { PrecomputeSubTimings } from '../streams/precomputer.js';
 import { StreamSelector } from '../parser/streamExpression.js';
 import {
+  embeddedSubtitlesOfOpenedStream,
   prewarmEmbeddedSubtitles,
   rememberEmbeddedStreams,
 } from '../embedded-subs/index.js';
@@ -1175,6 +1176,14 @@ export async function getSubtitles(
   );
   let allSubtitles: Subtitle[] = [];
 
+  // Started before the addons so its time budget runs alongside them; never rejects
+  const embeddedSubtitles = embeddedSubtitlesOfOpenedStream({
+    userData: ctx.userData,
+    id,
+    filename: parsedExtras.filename,
+    baseUrl: appConfig.bootstrap.baseUrl,
+  });
+
   await Promise.all(
     supportedAddons.map(async (addon) => {
       try {
@@ -1192,6 +1201,7 @@ export async function getSubtitles(
       }
     })
   );
+  allSubtitles.push(...(await embeddedSubtitles));
 
   return { success: true, data: allSubtitles, errors };
 }

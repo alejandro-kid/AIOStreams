@@ -79,6 +79,12 @@ export class ExtrasParser {
     this.extras = { ...this.extras, skip: value };
   }
 
+  /** Decoded: values are kept percent-encoded for the addons they are forwarded to. */
+  get filename(): string | undefined {
+    const { filename } = this.extras;
+    return filename === undefined ? undefined : decodeValue(filename);
+  }
+
   public has(key: keyof Extras): boolean {
     return key in this.extras && this.extras[key] !== undefined;
   }

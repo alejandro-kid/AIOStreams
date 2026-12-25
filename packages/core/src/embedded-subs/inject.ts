@@ -85,6 +85,11 @@ function withBlindEntries(
 
 let sharedMemory: PlaybackMemory | undefined;
 
+/** The memory the stream listing writes and the subtitles request reads. */
+export function sharedPlaybackMemory(): PlaybackMemory {
+  return (sharedMemory ??= playbackMemory());
+}
+
 async function saveTargets(
   memory: PlaybackMemory,
   key: string,
@@ -110,7 +115,7 @@ export function rememberEmbeddedStreams(
   userData: UserData,
   id: string,
   baseUrl: string,
-  memory: PlaybackMemory = (sharedMemory ??= playbackMemory())
+  memory: PlaybackMemory = sharedPlaybackMemory()
 ): ParsedStream[] {
   const apiKey = embeddedSubsApiKey(userData);
   if (!apiKey) return streams;
