@@ -21,7 +21,6 @@ export interface TtlStore {
 export const PLAYBACK_MEMORY_TTL_S = 30 * 24 * 3600;
 
 const API_KEY_HASH_CHARS = 16;
-const MAX_ENTRIES = 20000;
 
 /** `<16 chars of the RD key hash>:<content id>` */
 export function playbackKey(apiKey: string, id: string): string {
@@ -30,12 +29,13 @@ export function playbackKey(apiKey: string, id: string): string {
 
 /**
  * Writes through: the SQL backend otherwise buffers writes that `get` does not
- * see, and a subtitle request can follow the listing immediately.
+ * see, and a subtitle request can follow the listing immediately. That backend
+ * takes no maximum size: only the TTL removes entries.
  */
 function sqlStore(): TtlStore {
   const cache = Cache.getInstance<string, string>(
     'embedded-subs-playback',
-    MAX_ENTRIES,
+    undefined,
     'sql'
   );
   return {

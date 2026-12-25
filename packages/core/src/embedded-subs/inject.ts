@@ -24,6 +24,9 @@ import { defaultEmbeddedSubsDeps, prewarmEmbeddedSubtitle } from './service.js';
 
 const logger = createLogger('embedded-subs');
 
+/** Bounds the record one listing writes: the cache behind it has no size limit. */
+export const MAX_REMEMBERED_STREAMS = 50;
+
 export function buildEmbeddedSubtitleUrl(
   baseUrl: string,
   payload: string,
@@ -145,8 +148,9 @@ async function saveTargets(
 }
 
 /**
- * Remembers every eligible stream that has a filename; an eligible stream without
- * one keeps the v1 blind entries. Never mutates, never throws, reads no file.
+ * Remembers the first `MAX_REMEMBERED_STREAMS` eligible streams that have a
+ * filename; an eligible stream without one keeps the v1 blind entries. Never
+ * mutates, never throws, reads no file.
  */
 export function rememberEmbeddedStreams(
   streams: ParsedStream[],
@@ -165,7 +169,10 @@ export function rememberEmbeddedStreams(
       return withBlindEntries(stream, languages, apiKey, baseUrl);
     }
     // Streams arrive best first: the highest ranked one keeps a shared name.
-    if (!targets.has(stream.filename)) {
+    if (
+      !targets.has(stream.filename) &&
+      targets.size < MAX_REMEMBERED_STREAMS
+    ) {
       targets.set(stream.filename, stream.url!);
     }
     return stream;

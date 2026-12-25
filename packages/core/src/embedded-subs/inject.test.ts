@@ -10,6 +10,7 @@ import {
   buildEmbeddedSubtitleUrl,
   embeddedSubsApiKey,
   firstEligiblePayload,
+  MAX_REMEMBERED_STREAMS,
   prewarmEmbeddedSubtitles,
   rememberEmbeddedStreams,
   withEmbeddedSubtitlesResource,
@@ -110,6 +111,27 @@ describe('embedded subtitles listing', () => {
     assert.deepEqual(calls[0].targets, {
       'Show.S01E01.mkv': 'https://example.com/first',
     });
+  });
+
+  it('remembersOnlyTheFirstStreamsOfALongListing', () => {
+    const { memory, calls } = spyMemory();
+    const streams = Array.from({ length: 60 }, (_, i) =>
+      stream({ url: `https://example.com/${i}`, filename: `${i}.mkv` })
+    );
+    const out = list(
+      // Neither of the first two is an eligible stream with a filename
+      [stream({ filename: 'a.mp4' }), stream({ filename: undefined })].concat(
+        streams
+      ),
+      userData(),
+      memory
+    );
+    assert.equal(MAX_REMEMBERED_STREAMS, 50);
+    assert.deepEqual(
+      calls[0].targets,
+      Object.fromEntries(streams.slice(0, 50).map((s) => [s.filename, s.url]))
+    );
+    assert.equal(out.length, 62);
   });
 
   it('rememberedStreamsCarryNoBlindEntries', () => {
