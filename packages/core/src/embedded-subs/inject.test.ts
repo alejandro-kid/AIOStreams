@@ -1,6 +1,10 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
-import type { ParsedStream, UserData } from '../db/schemas.js';
+import type {
+  ParsedStream,
+  StrictManifestResource,
+  UserData,
+} from '../db/schemas.js';
 import { constants } from '../utils/index.js';
 import {
   buildEmbeddedSubtitleUrl,
@@ -8,6 +12,7 @@ import {
   firstEligiblePayload,
   prewarmEmbeddedSubtitles,
   rememberEmbeddedStreams,
+  withEmbeddedSubtitlesResource,
 } from './inject.js';
 import { decodeEmbeddedSubsPayload } from './payload.js';
 import {
@@ -235,5 +240,76 @@ describe('embedded subtitles listing', () => {
     assert.doesNotThrow(() => prewarmEmbeddedSubtitles([], userData()));
     assert.doesNotThrow(() => prewarmEmbeddedSubtitles([mp4], userData()));
     assert.equal(firstEligiblePayload([mp4], userData()), undefined);
+  });
+});
+
+describe('withEmbeddedSubtitlesResource', () => {
+  const streamResource: StrictManifestResource = {
+    name: 'stream',
+    types: ['movie', 'series'],
+    idPrefixes: ['tt'],
+  };
+
+  it('addsSubtitlesWithTheStreamTypesAndPrefixes', () => {
+    assert.deepEqual(
+      withEmbeddedSubtitlesResource([streamResource], userData()),
+      [
+        streamResource,
+        { name: 'subtitles', types: ['movie', 'series'], idPrefixes: ['tt'] },
+      ]
+    );
+  });
+
+  it('widensAnExistingSubtitlesResource', () => {
+    const resources: StrictManifestResource[] = [
+      { name: 'subtitles', types: ['movie'], idPrefixes: ['tt'] },
+      {
+        name: 'stream',
+        types: ['movie', 'anime'],
+        idPrefixes: ['tt', 'kitsu'],
+      },
+    ];
+    const original = structuredClone(resources);
+    assert.deepEqual(withEmbeddedSubtitlesResource(resources, userData()), [
+      {
+        name: 'subtitles',
+        types: ['movie', 'anime'],
+        idPrefixes: ['tt', 'kitsu'],
+      },
+      resources[1],
+    ]);
+    assert.deepEqual(resources, original);
+  });
+
+  it('clearsThePrefixesWhenEitherSideAcceptsAllIds', () => {
+    const subtitles = { name: 'subtitles', types: ['movie'] };
+    const prefixed = { ...subtitles, idPrefixes: ['tt'] };
+    const openStream = { name: 'stream', types: ['movie'] };
+    for (const resources of [
+      [prefixed, openStream],
+      [subtitles, streamResource],
+    ]) {
+      const [widened] = withEmbeddedSubtitlesResource(resources, userData());
+      assert.equal(widened.idPrefixes, undefined);
+    }
+  });
+
+  it('unchangedWhenTheOptionIsOffOrThereIsNoRdKey', () => {
+    for (const data of [
+      userData({ embeddedSubtitles: false }),
+      userData({ services: [] }),
+    ]) {
+      assert.deepEqual(withEmbeddedSubtitlesResource([streamResource], data), [
+        streamResource,
+      ]);
+    }
+  });
+
+  it('unchangedWithoutAStreamResource', () => {
+    const resources = [{ name: 'meta', types: ['movie'], idPrefixes: ['tt'] }];
+    assert.deepEqual(
+      withEmbeddedSubtitlesResource(resources, userData()),
+      resources
+    );
   });
 });

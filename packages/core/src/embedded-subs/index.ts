@@ -16,6 +16,7 @@ export {
   embeddedSubsApiKey,
   rememberEmbeddedStreams,
   prewarmEmbeddedSubtitles,
+  withEmbeddedSubtitlesResource,
 } from './inject.js';
 export { embeddedSubtitlesOfOpenedStream } from './opened.js';
 export { messageSrt, LOAD_FAILED_MESSAGE } from './domain.js';

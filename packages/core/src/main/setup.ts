@@ -14,6 +14,7 @@ import { createProxy } from '../proxy/index.js';
 import { getAddonName } from '../utils/general.js';
 import type { Addon, Resource, UserData } from '../db/index.js';
 import type { AIOStreamsContext } from './types.js';
+import { withEmbeddedSubtitlesResource } from '../embedded-subs/index.js';
 
 const logger = createLogger('core');
 
@@ -522,6 +523,11 @@ export function buildResources(ctx: AIOStreamsContext): void {
 
     ctx.supportedResources[instanceId] = addonResources;
   }
+
+  ctx.finalResources = withEmbeddedSubtitlesResource(
+    ctx.finalResources,
+    ctx.userData
+  );
 
   // if meta resource exists, add aiostreamserror to idPrefixes only if idPrefixes is defined
   const metaResource = ctx.finalResources.find((r) => r.name === 'meta');

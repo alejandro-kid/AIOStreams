@@ -1,4 +1,9 @@
-import type { ParsedStream, Subtitle, UserData } from '../db/schemas.js';
+import type {
+  ParsedStream,
+  StrictManifestResource,
+  Subtitle,
+  UserData,
+} from '../db/schemas.js';
 import { constants, createLogger } from '../utils/index.js';
 import {
   isEmbeddedSubsEligible,
@@ -50,6 +55,39 @@ function toPayload(
 /** RD key when the option is on and Real-Debrid is configured. */
 export function embeddedSubsApiKey(userData: UserData): string | undefined {
   return userData.embeddedSubtitles ? realDebridApiKey(userData) : undefined;
+}
+
+/** Both sides' values; no prefixes (all ids) as soon as one side has none. */
+function widened(
+  subtitles: StrictManifestResource,
+  stream: StrictManifestResource
+): StrictManifestResource {
+  return {
+    ...subtitles,
+    types: [...new Set([...subtitles.types, ...stream.types])],
+    idPrefixes:
+      subtitles.idPrefixes?.length && stream.idPrefixes?.length
+        ? [...new Set([...subtitles.idPrefixes, ...stream.idPrefixes])]
+        : undefined,
+  };
+}
+
+/**
+ * Declares `subtitles` for everything `stream` covers when embedded subtitles are
+ * on, so the client asks for them even without a subtitle addon. Never mutates.
+ */
+export function withEmbeddedSubtitlesResource(
+  resources: StrictManifestResource[],
+  userData: UserData
+): StrictManifestResource[] {
+  const stream = resources.find((r) => r.name === 'stream');
+  if (!stream || !embeddedSubsApiKey(userData)) return resources;
+  if (!resources.some((r) => r.name === 'subtitles')) {
+    return [...resources, { ...stream, name: 'subtitles' }];
+  }
+  return resources.map((r) =>
+    r.name === 'subtitles' ? widened(r, stream) : r
+  );
 }
 
 /** What the prewarm needs; undefined when the option can't apply. */
