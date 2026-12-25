@@ -376,7 +376,11 @@ describe('embedded subtitles of the opened stream', () => {
         )
       ).timedOut;
     const header = { segmentStart: 0, timecodeScaleNs: 1_000_000, tracks: [] };
-    assert.equal(await timedOut(() => new Promise(() => {}), 10), true);
+    // Settled at the end: a listing under way holds back every later prewarm
+    let finish = (_header: MkvHeader) => {};
+    const pending = new Promise<MkvHeader>((resolve) => (finish = resolve));
+    assert.equal(await timedOut(() => pending, 10), true);
+    finish(header);
     assert.equal(await timedOut(async () => header), false);
     assert.equal(
       await timedOut(() => Promise.reject(new Error('network down'))),

@@ -75,9 +75,19 @@ function isIdle(limit: LimitFunction): boolean {
   return limit.activeCount + limit.pendingCount + requestsInFlight === 0;
 }
 
-/** The prewarm of the file being watched may take the last slot, but never queues. */
-function hasFreeSlot({ limit, maxExtractions }: EmbeddedSubsDeps): boolean {
-  return limit.activeCount < maxExtractions && limit.pendingCount === 0;
+/**
+ * The prewarm of the file being watched may start next to another extraction, but
+ * it never queues and, like any prewarm, holds back while a request is under way.
+ */
+function canPrewarmOpened({
+  limit,
+  maxExtractions,
+}: EmbeddedSubsDeps): boolean {
+  return (
+    requestsInFlight === 0 &&
+    limit.activeCount < maxExtractions &&
+    limit.pendingCount === 0
+  );
 }
 
 /** An expected outcome served as a message; thrown only so the cache doesn't keep it. */
@@ -242,7 +252,7 @@ async function loadEmbeddedSubtitle(
     // between a request and the next one for that file.
     return deps.cache.fetch(key, async () => {
       const canStart =
-        mode === 'opened' ? hasFreeSlot(deps) : isIdle(deps.limit);
+        mode === 'opened' ? canPrewarmOpened(deps) : isIdle(deps.limit);
       if (!canStart || fileQueues.has(id)) throw new PrewarmSkipped();
       return extract();
     });
@@ -315,12 +325,15 @@ export function prewarmEmbeddedSubtitle(
   if (isIdle(deps.limit)) startPrewarm(payload, deps, 'prewarm');
 }
 
-/** Prewarm for the file being watched: starts when an extraction slot is free, never queues. */
+/**
+ * Prewarm for the file being watched: starts when an extraction slot is free and
+ * no request is under way, never queues.
+ */
 export function prewarmOpenedSubtitle(
   payload: EmbeddedSubsPayload,
   deps: EmbeddedSubsDeps
 ): void {
-  if (hasFreeSlot(deps)) startPrewarm(payload, deps, 'opened');
+  if (canPrewarmOpened(deps)) startPrewarm(payload, deps, 'opened');
 }
 
 function startPrewarm(

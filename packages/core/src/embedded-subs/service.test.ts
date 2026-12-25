@@ -492,7 +492,8 @@ describe('embedded subtitles service', () => {
   it('openedPrewarmSkipsAFileAlreadyBeingExtracted', async () => {
     const { opened, open } = gate();
     const deps = testDeps({ reader: heldAfterHeader(opened) });
-    const running = serveEmbeddedSubtitle(payload({ target: 'OPENED4' }), deps);
+    // A prewarm, so that only the per-file queue keeps the second one out
+    prewarmEmbeddedSubtitle(payload({ target: 'OPENED4' }), deps);
     await sleep(20);
     prewarmOpenedSubtitle(
       payload({ target: 'OPENED4', iso6392: 'eng', name: 'English' }),
@@ -500,7 +501,63 @@ describe('embedded subtitles service', () => {
     );
     await sleep(20);
     open();
-    await running;
+    await sleep(50);
+    assert.equal(deps.opened.length, 1);
+  });
+
+  it('openedPrewarmStartsNextToThePrewarmOfAnotherFile', async () => {
+    const { opened, open } = gate();
+    const deps = testDeps({ reader: heldAfterHeader(opened) });
+    prewarmEmbeddedSubtitle(payload({ target: 'OPENED5' }), deps);
+    await sleep(20);
+    prewarmOpenedSubtitle(payload({ target: 'OPENED6' }), deps);
+    await sleep(20);
+    assert.deepEqual(deps.opened, [
+      'https://x1.download.real-debrid.com/d/OPENED5/f.mkv',
+      'https://x1.download.real-debrid.com/d/OPENED6/f.mkv',
+    ]);
+    open();
+    await sleep(50);
+  });
+
+  it('openedPrewarmStaysOutWhileARequestIsStillResolvingItsTarget', async () => {
+    const { opened, open } = gate();
+    const resolved: string[] = [];
+    const deps = testDeps({
+      resolveTarget: async (url) => {
+        resolved.push(url);
+        await opened;
+        return `https://x1.download.real-debrid.com/d/${url}/f.mkv`;
+      },
+    });
+    const request = serveEmbeddedSubtitle(payload({ target: 'OPENED7' }), deps);
+    prewarmOpenedSubtitle(payload({ target: 'OPENED8' }), deps);
+    open();
+    assert.equal(await request, await expectedSpanishSrt());
+    await sleep(20);
+    assert.deepEqual(resolved, ['OPENED7']);
+    assert.equal(deps.opened.length, 1);
+  });
+
+  it('openedPrewarmStaysOutOfARequestThatArrivesWhileItsTargetResolves', async () => {
+    const prewarmTarget = gate();
+    const requestTarget = gate();
+    const deps = testDeps({
+      resolveTarget: async (url) => {
+        await (url === 'OPENED9' ? prewarmTarget : requestTarget).opened;
+        return `https://x1.download.real-debrid.com/d/${url}/f.mkv`;
+      },
+    });
+    prewarmOpenedSubtitle(payload({ target: 'OPENED9' }), deps);
+    const request = serveEmbeddedSubtitle(
+      payload({ target: 'OPENED10' }),
+      deps
+    );
+    prewarmTarget.open();
+    await sleep(20);
+    assert.deepEqual(deps.opened, []);
+    requestTarget.open();
+    assert.equal(await request, await expectedSpanishSrt());
     await sleep(20);
     assert.equal(deps.opened.length, 1);
   });
