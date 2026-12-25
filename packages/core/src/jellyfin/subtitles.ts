@@ -1,7 +1,11 @@
 import type { ParsedStream, Subtitle } from '../db/schemas.js';
 import { readSubtitleEnrichment } from './enrichment.js';
 import { msToTicks } from './media.js';
-import type { DeviceProfile, SubtitleTrack } from './types.js';
+import type {
+  DeviceProfile,
+  MediaSourceRecord,
+  SubtitleTrack,
+} from './types.js';
 
 export type SubtitleFormat = 'vtt' | 'srt' | 'ass' | 'json';
 
@@ -41,6 +45,34 @@ export function mergeSubtitleTracks(
 
 export function addonSubtitleTracks(subs: Subtitle[]): SubtitleTrack[] {
   return subs.map((s) => subtitleTrack(s, 'addon'));
+}
+
+/** Whether a lookup for the version's file may still add subtitles. */
+export function needsSubtitleLookup(record: MediaSourceRecord): boolean {
+  if (record.notice) return false;
+  return !record.subtitlesEnriched || !!record.subtitlesTimedOut;
+}
+
+/**
+ * Appends what a lookup for the version's file found, never moving a track:
+ * clients name them by position. Returns how many were new.
+ */
+export function mergeFileSubtitles(
+  record: MediaSourceRecord,
+  found: Subtitle[],
+  timedOut = false
+): number {
+  const seen = new Set(record.subtitles.map((t) => t.url));
+  let added = 0;
+  for (const track of addonSubtitleTracks(found)) {
+    if (!track.url || seen.has(track.url)) continue;
+    seen.add(track.url);
+    record.subtitles.push(track);
+    added++;
+  }
+  record.subtitlesEnriched = true;
+  record.subtitlesTimedOut = timedOut || undefined;
+  return added;
 }
 
 /**

@@ -4,7 +4,7 @@ import type {
   StrictManifestResource,
   UserData,
 } from '../db/index.js';
-import type { Preset } from '../db/schemas.js';
+import type { Preset, Subtitle } from '../db/schemas.js';
 import type Proxifier from '../streams/proxifier.js';
 import type StreamLimiter from '../streams/limiter.js';
 import type {
@@ -27,6 +27,11 @@ export interface AIOStreamsResponse<T> {
   success: boolean;
   data: T;
   errors: AIOStreamsError[];
+}
+
+export interface SubtitlesResponse extends AIOStreamsResponse<Subtitle[]> {
+  /** The opened file's embedded tracks are missing, but asking again may find them. */
+  embeddedTimedOut: boolean;
 }
 
 export interface AIOStreamsOptions {

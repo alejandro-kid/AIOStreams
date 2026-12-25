@@ -1,5 +1,4 @@
 import {
-  addonSubtitleTracks,
   applyStoredMediaInfo,
   idsFromVideoId,
   config as appConfig,
@@ -13,6 +12,8 @@ import {
   FULL_SUPPORT,
   requestLockType,
   isPlayable,
+  mergeFileSubtitles,
+  needsSubtitleLookup,
   resolveMarkerId as markerIdFor,
   newPlaySessionId,
   noticeRecordFrom,
@@ -251,6 +252,7 @@ function keepEnrichedSubtitles(
     if (!before) continue;
     source.subtitles = before.subtitles;
     source.subtitlesEnriched = true;
+    source.subtitlesTimedOut = before.subtitlesTimedOut;
   }
 }
 
@@ -448,7 +450,7 @@ export async function enrichSourceSubtitles(
   const record = msid
     ? memo.sources.find((s) => s.msid === msid)
     : memo.sources[0];
-  if (!record || record.notice || record.subtitlesEnriched) return;
+  if (!record || !needsSubtitleLookup(record)) return;
   const extras = fileExtrasFor(record);
 
   const engine = await ctx.engine();
@@ -467,15 +469,11 @@ export async function enrichSourceSubtitles(
     });
   if (!res) return;
 
-  const seen = new Set(record.subtitles.map((t) => t.url));
-  let added = 0;
-  for (const track of addonSubtitleTracks(res.data ?? [])) {
-    if (!track.url || seen.has(track.url)) continue;
-    seen.add(track.url);
-    record.subtitles.push(track);
-    added++;
-  }
-  record.subtitlesEnriched = true;
+  const added = mergeFileSubtitles(
+    record,
+    res.data ?? [],
+    res.embeddedTimedOut
+  );
   logger.debug(
     { itemId: memo.itemId, msid: record.msid, added },
     'file-matched subtitles merged'

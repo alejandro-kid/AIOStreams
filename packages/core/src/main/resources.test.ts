@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import pLimit from 'p-limit';
 import type { Subtitle, UserData } from '../db/schemas.js';
 import type { MkvHeader } from '../embedded-subs/extract.js';
-import { embeddedSubtitlesOfOpenedStream } from '../embedded-subs/opened.js';
+import { listOpenedStreamSubtitles } from '../embedded-subs/opened.js';
 import {
   playbackKey,
   playbackMemory,
@@ -94,8 +94,8 @@ async function listing(readHeader: () => Promise<MkvHeader>, budgetMs = 1000) {
     noticeAfterMs: 5_000,
   };
   const memory = await rememberedMemory();
-  return (request: Parameters<typeof embeddedSubtitlesOfOpenedStream>[0]) =>
-    embeddedSubtitlesOfOpenedStream(request, deps, memory, budgetMs);
+  return (request: Parameters<typeof listOpenedStreamSubtitles>[0]) =>
+    listOpenedStreamSubtitles(request, deps, memory, budgetMs);
 }
 
 const ids = (subtitles: Subtitle[]) => subtitles.map((s) => s.id);
@@ -118,6 +118,7 @@ describe('getSubtitles with embedded subtitles on', () => {
     );
     assert.deepEqual(ids(res.data), ['addon-1', 'embedded-fra']);
     assert.deepEqual(res.errors, []);
+    assert.equal(res.embeddedTimedOut, false);
   });
 
   it('keepsTheAddonsWhenTheHeaderFails', async () => {
@@ -159,5 +160,6 @@ describe('getSubtitles with embedded subtitles on', () => {
       await listing(() => new Promise(() => {}), 10)
     );
     assert.deepEqual(ids(res.data), ['addon-1']);
+    assert.equal(res.embeddedTimedOut, true);
   });
 });

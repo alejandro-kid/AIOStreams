@@ -8,10 +8,7 @@ import { constants, ExtrasParser } from '../utils/index.js';
 import type { MkvHeader } from './extract.js';
 import { rememberEmbeddedStreams } from './inject.js';
 import type { MkvTrack } from './matroska.js';
-import {
-  embeddedSubtitlesOfOpenedStream,
-  type OpenedRequest,
-} from './opened.js';
+import { listOpenedStreamSubtitles, type OpenedRequest } from './opened.js';
 import { decodeEmbeddedSubsPayload } from './payload.js';
 import {
   playbackKey,
@@ -134,6 +131,10 @@ function depsWithTracks(...tracks: MkvTrack[]): SpyDeps {
   const header = { segmentStart: 0, timecodeScaleNs: 1_000_000, tracks };
   return testDeps({ headers: { fetch: async () => header } });
 }
+
+const embeddedSubtitlesOfOpenedStream = async (
+  ...args: Parameters<typeof listOpenedStreamSubtitles>
+) => (await listOpenedStreamSubtitles(...args)).entries;
 
 const langs = (entries: Subtitle[]) => entries.map((e) => e.lang);
 
@@ -359,6 +360,28 @@ describe('embedded subtitles of the opened stream', () => {
     );
     assert.ok(langs(entries).includes('spa'));
     assert.equal(reads, readsBefore);
+  });
+
+  it('onlyAnExhaustedBudgetCountsAsTimedOut', async () => {
+    const timedOut = async (
+      fetch: EmbeddedSubsDeps['headers']['fetch'],
+      budgetMs?: number
+    ) =>
+      (
+        await listOpenedStreamSubtitles(
+          request(),
+          testDeps({ headers: { fetch } }),
+          await rememberedMemory(),
+          budgetMs
+        )
+      ).timedOut;
+    const header = { segmentStart: 0, timecodeScaleNs: 1_000_000, tracks: [] };
+    assert.equal(await timedOut(() => new Promise(() => {}), 10), true);
+    assert.equal(await timedOut(async () => header), false);
+    assert.equal(
+      await timedOut(() => Promise.reject(new Error('network down'))),
+      false
+    );
   });
 
   it('prewarmsTheMostPreferredLanguageTheFileHas', async () => {

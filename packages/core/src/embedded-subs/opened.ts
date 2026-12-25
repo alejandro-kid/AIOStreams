@@ -39,8 +39,14 @@ export interface OpenedRequest {
   baseUrl: string;
 }
 
+export interface OpenedSubtitles {
+  entries: Subtitle[];
+  /** The file was still being read: a later request may find its entries. */
+  timedOut: boolean;
+}
+
 /** `reason` says why there are no entries. */
-interface Listing {
+interface Listing extends Partial<OpenedSubtitles> {
   entries: Subtitle[];
   reason?: string;
 }
@@ -125,7 +131,8 @@ async function withinBudget(
   let timer: NodeJS.Timeout | undefined;
   const timeout = new Promise<Listing>((resolve) => {
     timer = setTimeout(
-      () => resolve({ entries: [], reason: 'budget exhausted' }),
+      () =>
+        resolve({ entries: [], timedOut: true, reason: 'budget exhausted' }),
       budgetMs
     );
   });
@@ -137,20 +144,20 @@ async function withinBudget(
 }
 
 /**
- * One entry per embedded text track of the opened file; never rejects, [] when
+ * One entry per embedded text track of the opened file; never rejects, none when
  * it can't tell. A read that outlasts the budget goes on, so the next request
  * finds the header cached.
  */
-export async function embeddedSubtitlesOfOpenedStream(
+export async function listOpenedStreamSubtitles(
   request: OpenedRequest,
   deps?: EmbeddedSubsDeps,
   memory?: PlaybackMemory,
   budgetMs: number = LISTING_BUDGET_MS
-): Promise<Subtitle[]> {
+): Promise<OpenedSubtitles> {
   // Around everything, as the caller answers with other addons' subtitles too
   try {
     const apiKey = embeddedSubsApiKey(request.userData);
-    if (!apiKey || !request.filename) return [];
+    if (!apiKey || !request.filename) return { entries: [], timedOut: false };
     const startedAt = Date.now();
     // Caught here, not after the race: it may fail once the budget has answered
     const listing = listOpenedFile(
@@ -163,13 +170,17 @@ export async function embeddedSubtitlesOfOpenedStream(
       entries: [],
       reason: failureReason(e),
     }));
-    const { entries, reason } = await withinBudget(listing, budgetMs);
+    const {
+      entries,
+      timedOut = false,
+      reason,
+    } = await withinBudget(listing, budgetMs);
     logger.debug(
       { entries: entries.length, reason, durationMs: Date.now() - startedAt },
       'listed embedded subtitles of the opened stream'
     );
-    return entries;
+    return { entries, timedOut };
   } catch {
-    return [];
+    return { entries: [], timedOut: false };
   }
 }

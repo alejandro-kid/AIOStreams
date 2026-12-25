@@ -26,7 +26,7 @@ import type { ServiceWrapServiceTiming } from './serviceWrapper.js';
 import type { PrecomputeSubTimings } from '../streams/precomputer.js';
 import { StreamSelector } from '../parser/streamExpression.js';
 import {
-  embeddedSubtitlesOfOpenedStream,
+  listOpenedStreamSubtitles,
   prewarmEmbeddedSubtitles,
   rememberEmbeddedStreams,
 } from '../embedded-subs/index.js';
@@ -43,6 +43,7 @@ import type {
   AIOStreamsContext,
   AIOStreamsError,
   AIOStreamsResponse,
+  SubtitlesResponse,
 } from './types.js';
 import { buildStatistics } from './statistics.js';
 import { precacheCache } from './caches.js';
@@ -1162,8 +1163,8 @@ export async function getSubtitles(
   type: string,
   id: string,
   extras?: string,
-  embeddedSubtitlesOf = embeddedSubtitlesOfOpenedStream
-): Promise<AIOStreamsResponse<Subtitle[]>> {
+  listEmbedded = listOpenedStreamSubtitles
+): Promise<SubtitlesResponse> {
   logger.debug({ type, id, extras }, 'handling subtitle request');
 
   const supportedAddons = getAddonsForResource(ctx, 'subtitles', type, id);
@@ -1178,7 +1179,7 @@ export async function getSubtitles(
   let allSubtitles: Subtitle[] = [];
 
   // Started before the addons so its time budget runs alongside them; never rejects
-  const embeddedSubtitles = embeddedSubtitlesOf({
+  const embeddedListing = listEmbedded({
     userData: ctx.userData,
     id,
     filename: parsedExtras.filename,
@@ -1202,9 +1203,15 @@ export async function getSubtitles(
       }
     })
   );
-  allSubtitles.push(...(await embeddedSubtitles));
+  const { entries, timedOut } = await embeddedListing;
+  allSubtitles.push(...entries);
 
-  return { success: true, data: allSubtitles, errors };
+  return {
+    success: true,
+    data: allSubtitles,
+    errors,
+    embeddedTimedOut: timedOut,
+  };
 }
 
 export async function getAddonCatalog(
