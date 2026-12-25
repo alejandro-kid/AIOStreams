@@ -259,6 +259,23 @@ describe('tracks to entries', () => {
     );
   });
 
+  it('aTrackNamedLikeAnOrdinalSuffixKeepsGroupsUnique', () => {
+    assert.deepEqual(
+      groups([
+        track(2, 'eng'),
+        track(3, 'eng', { name: 'Signs' }),
+        track(4, 'eng', { name: 'Signs' }),
+        track(5, 'eng', { name: 'Signs 2' }),
+      ]),
+      [
+        undefined,
+        'English – Signs 3 (embedded)',
+        'English – Signs 4 (embedded)',
+        'English – Signs 2 (embedded)',
+      ]
+    );
+  });
+
   it('unknownLanguageIsNeverMain', () => {
     assert.deepEqual(describeTracks([track(2, 'und'), track(3, '')]), [
       {

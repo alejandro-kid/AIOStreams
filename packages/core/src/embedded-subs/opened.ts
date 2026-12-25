@@ -109,7 +109,8 @@ async function listOpenedFile(
   memory: PlaybackMemory = sharedPlaybackMemory()
 ): Promise<Listing> {
   const targets = await memory.recall(playbackKey(apiKey, id));
-  const target = targets?.[filename];
+  const target =
+    targets && Object.hasOwn(targets, filename) ? targets[filename] : undefined;
   if (!target) return { entries: [], reason: 'not remembered' };
 
   const file = { target, apiKey };
@@ -181,7 +182,11 @@ export async function listOpenedStreamSubtitles(
       'listed embedded subtitles of the opened stream'
     );
     return { entries, timedOut };
-  } catch {
+  } catch (e) {
+    logger.debug(
+      { reason: failureReason(e) },
+      'could not list embedded subtitles of the opened stream'
+    );
     return { entries: [], timedOut: false };
   }
 }

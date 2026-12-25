@@ -134,6 +134,13 @@ function descriptor(track: TextTrack, ordinal: number): string {
   return track.forced ? 'Forced' : String(ordinal);
 }
 
+/** `label` with the first number from `ordinal` on that no other label has. */
+function numbered(label: string, ordinal: number, taken: Set<string>): string {
+  let n = ordinal;
+  while (taken.has(`${label} ${n}`)) n++;
+  return `${label} ${n}`;
+}
+
 /** Menu entries in file order: one main track per known language, the rest as named variants. */
 export function describeTracks(tracks: TextTrack[]): TrackEntry[] {
   const seen = new Map<string, number>();
@@ -158,14 +165,18 @@ export function describeTracks(tracks: TextTrack[]): TrackEntry[] {
   for (const { main, label } of described) {
     if (!main) labelUses.set(label, (labelUses.get(label) ?? 0) + 1);
   }
+  // Every plain label is taken from the start, so no number imitates one
+  const taken = new Set(labelUses.keys());
 
   return described
     .slice(0, MAX_TRACK_ENTRIES)
     .map(({ track, main, languageName, iso6392, ordinal, label }) => {
       const entry = { track: track.number, main, languageName };
       if (main) return { ...entry, iso6392 };
-      const suffix = labelUses.get(label)! > 1 ? ` ${ordinal}` : '';
-      return { ...entry, group: `${label}${suffix} (embedded)` };
+      const unique =
+        labelUses.get(label)! > 1 ? numbered(label, ordinal, taken) : label;
+      taken.add(unique);
+      return { ...entry, group: `${unique} (embedded)` };
     });
 }
 

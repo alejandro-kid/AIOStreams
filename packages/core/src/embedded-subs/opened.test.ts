@@ -29,7 +29,15 @@ const file = new Uint8Array(
     fileURLToPath(new URL('./fixtures/fixture.mkv', import.meta.url))
   )
 );
-const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+/** Waits for background work to reach `cond`. */
+async function until(cond: () => boolean, timeoutMs = 5_000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (!cond()) {
+    if (Date.now() > deadline) throw new Error('timed out waiting');
+    await new Promise((r) => setTimeout(r, 1));
+  }
+}
 
 function userData(over: Record<string, unknown> = {}): UserData {
   return {
@@ -132,7 +140,7 @@ function depsWithTracks(...tracks: MkvTrack[]): SpyDeps {
   return testDeps({ headers: { fetch: async () => header } });
 }
 
-const embeddedSubtitlesOfOpenedStream = async (
+const listedEntries = async (
   ...args: Parameters<typeof listOpenedStreamSubtitles>
 ) => (await listOpenedStreamSubtitles(...args)).entries;
 
@@ -147,7 +155,7 @@ function payloadOf(entry: Subtitle) {
 
 describe('embedded subtitles of the opened stream', () => {
   it('oneEntryPerTrackOfTheOpenedFile', async () => {
-    const entries = await embeddedSubtitlesOfOpenedStream(
+    const entries = await listedEntries(
       request(),
       depsWithTracks(text(3, 'spa'), text(4, 'eng'), text(5, 'fre')),
       await rememberedMemory()
@@ -160,7 +168,7 @@ describe('embedded subtitles of the opened stream', () => {
   });
 
   it('mainEntryUsesTheV1Payload', async () => {
-    const [entry] = await embeddedSubtitlesOfOpenedStream(
+    const [entry] = await listedEntries(
       request(),
       depsWithTracks(text(3, 'spa')),
       await rememberedMemory()
@@ -177,7 +185,7 @@ describe('embedded subtitles of the opened stream', () => {
   });
 
   it('variantEntryIsItsOwnGroupAndNamesItsTrack', async () => {
-    const entries = await embeddedSubtitlesOfOpenedStream(
+    const entries = await listedEntries(
       request(),
       depsWithTracks(text(3, 'spa'), text(7, 'spa', { name: 'Latino' })),
       await rememberedMemory()
@@ -198,7 +206,7 @@ describe('embedded subtitles of the opened stream', () => {
   });
 
   it('aTrackOfUnknownLanguageIsListedAsUndetermined', async () => {
-    const [entry] = await embeddedSubtitlesOfOpenedStream(
+    const [entry] = await listedEntries(
       request(),
       depsWithTracks(text(3, 'und')),
       await rememberedMemory()
@@ -208,7 +216,7 @@ describe('embedded subtitles of the opened stream', () => {
   });
 
   it('aLanguageTheUserDidNotPreferIsStillListed', async () => {
-    const entries = await embeddedSubtitlesOfOpenedStream(
+    const entries = await listedEntries(
       request({ userData: userData({ preferredSubtitles: ['Spanish'] }) }),
       depsWithTracks(text(3, 'fre')),
       await rememberedMemory()
@@ -220,11 +228,7 @@ describe('embedded subtitles of the opened stream', () => {
     const deps = depsWithTracks(text(3, 'spa'));
     const memory = await rememberedMemory();
     assert.deepEqual(
-      await embeddedSubtitlesOfOpenedStream(
-        request({ filename: undefined }),
-        deps,
-        memory
-      ),
+      await listedEntries(request({ filename: undefined }), deps, memory),
       []
     );
     assert.deepEqual(deps.resolved, []);
@@ -234,18 +238,28 @@ describe('embedded subtitles of the opened stream', () => {
     const deps = depsWithTracks(text(3, 'spa'));
     const memory = await rememberedMemory();
     for (const over of [{ filename: 'Other.mkv' }, { id: 'tt1:1:3' }]) {
-      assert.deepEqual(
-        await embeddedSubtitlesOfOpenedStream(request(over), deps, memory),
-        []
-      );
+      assert.deepEqual(await listedEntries(request(over), deps, memory), []);
     }
+    assert.deepEqual(deps.resolved, []);
+  });
+
+  it('aFilenameNamedLikeAnObjectMethodIsNotRemembered', async () => {
+    const deps = depsWithTracks(text(3, 'spa'));
+    assert.deepEqual(
+      await listedEntries(
+        request({ filename: 'toString' }),
+        deps,
+        await rememberedMemory()
+      ),
+      []
+    );
     assert.deepEqual(deps.resolved, []);
   });
 
   it('optionOffNoEntries', async () => {
     const deps = depsWithTracks(text(3, 'spa'));
     assert.deepEqual(
-      await embeddedSubtitlesOfOpenedStream(
+      await listedEntries(
         request({ userData: userData({ embeddedSubtitles: false }) }),
         deps,
         await rememberedMemory()
@@ -257,7 +271,7 @@ describe('embedded subtitles of the opened stream', () => {
 
   it('aFileWithoutTextTracksGivesNoEntries', async () => {
     assert.deepEqual(
-      await embeddedSubtitlesOfOpenedStream(
+      await listedEntries(
         request(),
         depsWithTracks(text(3, 'spa', { codecId: 'S_HDMV/PGS' })),
         await rememberedMemory()
@@ -273,11 +287,7 @@ describe('embedded subtitles of the opened stream', () => {
       }),
     });
     assert.deepEqual(
-      await embeddedSubtitlesOfOpenedStream(
-        request(),
-        deps,
-        await rememberedMemory()
-      ),
+      await listedEntries(request(), deps, await rememberedMemory()),
       []
     );
   });
@@ -290,7 +300,7 @@ describe('embedded subtitles of the opened stream', () => {
       },
     });
     assert.deepEqual(
-      await embeddedSubtitlesOfOpenedStream(
+      await listedEntries(
         request({ userData: broken }),
         depsWithTracks(text(3, 'spa')),
         await rememberedMemory()
@@ -304,23 +314,30 @@ describe('embedded subtitles of the opened stream', () => {
     const onUnhandled = (e: unknown) => unhandled.push(e);
     process.on('unhandledRejection', onUnhandled);
     try {
+      let fail = () => {};
+      const failing = new Promise<void>((resolve) => (fail = resolve));
+      let failed = false;
       const deps = testDeps({
         openReader: () => ({
           read: async () => {
-            await sleep(40);
+            await failing;
+            failed = true;
             throw new Error('network down');
           },
         }),
       });
       assert.deepEqual(
-        await embeddedSubtitlesOfOpenedStream(
+        await listedEntries(
           request({ budgetMs: 10 }),
           deps,
           await rememberedMemory()
         ),
         []
       );
-      await sleep(80);
+      fail();
+      await until(() => failed);
+      // Unhandled rejections are reported once the microtasks have run
+      await new Promise((r) => setImmediate(r));
       assert.deepEqual(unhandled, []);
     } finally {
       process.off('unhandledRejection', onUnhandled);
@@ -342,25 +359,16 @@ describe('embedded subtitles of the opened stream', () => {
     });
     const memory = await rememberedMemory();
     assert.deepEqual(
-      await embeddedSubtitlesOfOpenedStream(
-        request({ budgetMs: 20 }),
-        deps,
-        memory
-      ),
+      await listedEntries(request({ budgetMs: 20 }), deps, memory),
       []
     );
     assert.deepEqual(deps.extractions, []);
 
     open();
-    await sleep(20);
     // The late header still starts the prewarm
-    assert.equal(deps.extractions.length, 1);
+    await until(() => deps.extractions.length === 1);
     const readsBefore = reads;
-    const entries = await embeddedSubtitlesOfOpenedStream(
-      request(),
-      deps,
-      memory
-    );
+    const entries = await listedEntries(request(), deps, memory);
     assert.ok(langs(entries).includes('spa'));
     assert.equal(reads, readsBefore);
   });
@@ -392,7 +400,7 @@ describe('embedded subtitles of the opened stream', () => {
 
   it('prewarmsTheMostPreferredLanguageTheFileHas', async () => {
     const deps = depsWithTracks(text(3, 'fre'), text(4, 'eng'));
-    await embeddedSubtitlesOfOpenedStream(
+    await listedEntries(
       request({
         userData: userData({
           preferredSubtitles: ['Spanish', 'English', 'French'],
@@ -401,20 +409,21 @@ describe('embedded subtitles of the opened stream', () => {
       deps,
       await rememberedMemory()
     );
-    await sleep(5);
+    await until(() => deps.extractions.length > 0);
     assert.equal(deps.extractions.length, 1);
     assert.match(deps.extractions[0], /:FILE:eng$/);
   });
 
   it('noPreferredLanguageListsButDoesNotPrewarm', async () => {
     const deps = depsWithTracks(text(3, 'spa'));
-    const entries = await embeddedSubtitlesOfOpenedStream(
+    const entries = await listedEntries(
       request({ userData: userData({ preferredSubtitles: [] }) }),
       deps,
       await rememberedMemory()
     );
-    await sleep(5);
     assert.deepEqual(langs(entries), ['spa']);
+    // A prewarm would have resolved the target again before the listing answered
+    assert.deepEqual(deps.resolved, [TARGET]);
     assert.deepEqual(deps.extractions, []);
   });
 
@@ -433,7 +442,7 @@ describe('embedded subtitles of the opened stream', () => {
     for (const sent of [filename, encodeURIComponent(filename)]) {
       const extras = new ExtrasParser(`filename=${sent}&videoSize=9964324127`);
       assert.equal(extras.filename, filename);
-      const entries = await embeddedSubtitlesOfOpenedStream(
+      const entries = await listedEntries(
         request({ filename: extras.filename }),
         depsWithTracks(text(3, 'spa')),
         memory

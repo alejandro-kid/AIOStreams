@@ -107,7 +107,7 @@ export function DisplayDebug() {
       <SettingsCard
         title="Embedded Subtitles"
         id="embeddedSubtitles"
-        description="Extracts text subtitles embedded in Real-Debrid MKV files and offers them as external subtitles, for players that can't show embedded ones (e.g. Stremio on Hisense VIDAA TVs). The first time takes about a minute per episode."
+        description="Extracts text subtitles embedded in Real-Debrid MKV files and offers them as external subtitles, for players that can't show embedded ones (e.g. Stremio on Hisense VIDAA TVs). The first time takes about a minute per episode. Reinstall the addon after enabling this."
       >
         <Switch
           label="Enable"

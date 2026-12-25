@@ -18,17 +18,17 @@ Under **Also in the list**, find the **Embedded Subtitles** card and turn on
 off, nothing changes in your streams.
 
 <Callout type="warn">
-  If you had no subtitle addon configured before, reinstall AIOStreams in
-  Stremio after enabling this, even if you had already enabled it in an earlier
-  version. Stremio only starts asking an addon for subtitles once it is
-  reinstalled, so until then no embedded subtitles appear.
+  Reinstall the addon after enabling this option, even if you had already
+  enabled it in an earlier version. Enabling it changes what AIOStreams tells
+  Stremio it can provide subtitles for, and Stremio only picks that up on a
+  reinstall, so until then embedded subtitles may not appear.
 </Callout>
 
 ## What to expect
 
 - The subtitles appear when you open a stream, not in the stream list.
-  AIOStreams then reads which tracks the file has and lists every text track,
-  whatever its language.
+  AIOStreams then reads which tracks the file has and lists every text track, up
+  to 40 per file, whatever its language.
 - The main track of each language appears under that language, next to the
   subtitles of your other addons. If a language has both a full and a forced
   track, the main one is the full track.
@@ -40,9 +40,11 @@ off, nothing changes in your streams.
   embedded subtitles. Open the stream again to see them.
 - If the entries are missing when you resume something from your library, load
   its stream list again and reopen the stream.
-- One track is prepared in advance when you open a stream: the first of your
-  preferred subtitle languages that the file has, looking at the first three. If
-  that list is empty, your preferred languages are used instead.
+- Tracks in your preferred subtitle languages are prepared in advance when the
+  server has capacity: one track of the first eligible stream when streams are
+  listed, and one of the file you open. For the file you open, it is the first of
+  your top three languages that the file has. If you set no preferred subtitle
+  languages, your preferred languages are used instead.
 - The first time you select a track for an episode, extraction takes about a
   minute, and the subtitles appear when it finishes. If it takes longer than
   75 seconds, the track shows a notice saying the subtitles are being
