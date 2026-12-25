@@ -14,6 +14,7 @@ import {
   parseInfo,
   parseTracks,
   readSegmentLayout,
+  type CueRef,
   type MkvTrack,
 } from './matroska.js';
 
@@ -125,6 +126,53 @@ export function textTracks(header: MkvHeader): MkvTrack[] {
   );
 }
 
+/** Why a track is refused before any of its lines is read. */
+type Refusal = 'unsupported-encoding' | 'incomplete-index';
+
+/** Body of the file's Cues; undefined when it has none or they can't be parsed. */
+async function readCuesBody(
+  reader: RangeReader,
+  { segmentStart, cuesPosition }: MkvHeader
+): Promise<Uint8Array | undefined> {
+  return cuesPosition === undefined
+    ? undefined
+    : readElementBody(reader, segmentStart + cuesPosition);
+}
+
+/**
+ * Where the lines of `track` are, or why it is refused. Listing and extraction
+ * both decide here, so a listed track is never refused up front. `cuesBody` is
+ * asked for only when the header doesn't settle it.
+ */
+async function trackCues(
+  header: MkvHeader,
+  track: MkvTrack,
+  cuesBody: () => Promise<Uint8Array | undefined>
+): Promise<CueRef[] | Refusal> {
+  if (track.encoding?.kind === 'unsupported') return 'unsupported-encoding';
+  const body = await cuesBody();
+  if (!body) return 'incomplete-index';
+  const cues = parseCues(body, track.number, header.timecodeScaleNs);
+  return isCueIndexComplete(cues.length, header.durationMs)
+    ? cues
+    : 'incomplete-index';
+}
+
+/** The text tracks of `header` that extraction would not refuse up front. */
+export async function extractableTextTracks(
+  reader: RangeReader,
+  header: MkvHeader
+): Promise<MkvTrack[]> {
+  let body: Promise<Uint8Array | undefined> | undefined;
+  const cuesBody = () => (body ??= readCuesBody(reader, header));
+  const extractable: MkvTrack[] = [];
+  for (const track of textTracks(header)) {
+    const cues = await trackCues(header, track, cuesBody);
+    if (typeof cues !== 'string') extractable.push(track);
+  }
+  return extractable;
+}
+
 /**
  * Extracts one text subtitle track as SRT; reads are sequential. By language
  * it takes that language's main track. A `header` already read is not read again.
@@ -135,7 +183,6 @@ export async function extractEmbeddedSubtitle(
   header?: MkvHeader
 ): Promise<ExtractOutcome> {
   const mkv = header ?? (await readHeader(reader));
-  const { segmentStart, cuesPosition } = mkv;
   const track =
     'track' in select
       ? textTracks(mkv).find((t) => t.number === select.track)
@@ -145,20 +192,13 @@ export async function extractEmbeddedSubtitle(
   const duration = mkv.durationMs !== undefined && {
     durationMs: mkv.durationMs,
   };
-  if (track.encoding?.kind === 'unsupported') {
-    return { kind: 'unsupported-encoding', ...duration };
-  }
-  const incomplete: ExtractOutcome = { kind: 'incomplete-index', ...duration };
-  if (cuesPosition === undefined) return incomplete;
-  const cuesBody = await readElementBody(reader, segmentStart + cuesPosition);
-  if (!cuesBody) return incomplete;
-  const cues = parseCues(cuesBody, track.number, mkv.timecodeScaleNs);
-  if (!isCueIndexComplete(cues.length, mkv.durationMs)) return incomplete;
+  const cues = await trackCues(mkv, track, () => readCuesBody(reader, mkv));
+  if (typeof cues === 'string') return { kind: cues, ...duration };
 
   const blocks: { timeMs: number; durationMs?: number; text: string }[] = [];
   for (const cue of cues) {
     const at =
-      segmentStart +
+      mkv.segmentStart +
       cue.clusterPosition +
       cue.relativePosition +
       BLOCK_WINDOW_SKIP;

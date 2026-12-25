@@ -101,11 +101,18 @@ interface SpyDeps extends EmbeddedSubsDeps {
   extractions: string[];
 }
 
+function mapCache<V>() {
+  const values = new Map<string, V>();
+  return singleFlight<V>({
+    getAsync: async (key) => values.get(key),
+    set: (key, value) => void values.set(key, value),
+  });
+}
+
 /** Every target is one RD file; extractions are recorded instead of run. */
 function testDeps(over: Partial<EmbeddedSubsDeps> = {}): SpyDeps {
   const resolved: string[] = [];
   const extractions: string[] = [];
-  const headers = new Map<string, MkvHeader>();
   return {
     resolved,
     extractions,
@@ -124,20 +131,32 @@ function testDeps(over: Partial<EmbeddedSubsDeps> = {}): SpyDeps {
     },
     limit: pLimit(2),
     maxExtractions: 2,
-    headers: singleFlight<MkvHeader>({
-      getAsync: async (key) => headers.get(key),
-      set: (key, header) => void headers.set(key, header),
-    }),
+    headers: mapCache<MkvHeader>(),
+    extractable: mapCache<number[]>(),
     headerLimit: pLimit(4),
     noticeAfterMs: 5_000,
     ...over,
   };
 }
 
-/** Deps whose file holds `tracks`. */
-function depsWithTracks(...tracks: MkvTrack[]): SpyDeps {
+/** Deps whose file holds `tracks`, of which only `extractable` can be extracted. */
+function depsWithExtractable(
+  extractable: number[],
+  ...tracks: MkvTrack[]
+): SpyDeps {
   const header = { segmentStart: 0, timecodeScaleNs: 1_000_000, tracks };
-  return testDeps({ headers: { fetch: async () => header } });
+  return testDeps({
+    headers: { fetch: async () => header },
+    extractable: { fetch: async () => extractable },
+  });
+}
+
+/** Deps whose file holds `tracks`, all of them extractable. */
+function depsWithTracks(...tracks: MkvTrack[]): SpyDeps {
+  return depsWithExtractable(
+    tracks.map((t) => t.number),
+    ...tracks
+  );
 }
 
 const listedEntries = async (
@@ -280,6 +299,39 @@ describe('embedded subtitles of the opened stream', () => {
     );
   });
 
+  it('aTrackThatCannotBeExtractedIsNotListed', async () => {
+    const entries = await listedEntries(
+      request(),
+      depsWithExtractable([4], text(3, 'spa'), text(4, 'eng')),
+      await rememberedMemory()
+    );
+    assert.deepEqual(langs(entries), ['eng']);
+  });
+
+  it('aVariantStaysAVariantWhenItsMainTrackCannotBeExtracted', async () => {
+    const entries = await listedEntries(
+      request(),
+      depsWithExtractable(
+        [7],
+        text(3, 'spa'),
+        text(7, 'spa', { name: 'Latino' })
+      ),
+      await rememberedMemory()
+    );
+    assert.deepEqual(langs(entries), ['Spanish – Latino (embedded)']);
+    assert.equal(payloadOf(entries[0]).payload.track, 7);
+  });
+
+  it('noExtractableTrackGivesNoEntries', async () => {
+    const deps = depsWithExtractable([], text(3, 'spa'), text(4, 'eng'));
+    assert.deepEqual(
+      await listedEntries(request(), deps, await rememberedMemory()),
+      []
+    );
+    assert.deepEqual(deps.resolved, [TARGET]);
+    assert.deepEqual(deps.extractions, []);
+  });
+
   it('aHeaderThatFailsGivesNoEntries', async () => {
     const deps = testDeps({
       openReader: () => ({
@@ -412,6 +464,28 @@ describe('embedded subtitles of the opened stream', () => {
     await until(() => deps.extractions.length > 0);
     assert.equal(deps.extractions.length, 1);
     assert.match(deps.extractions[0], /:FILE:eng$/);
+  });
+
+  it('doesNotPrewarmALanguageWhoseMainTrackCannotBeExtracted', async () => {
+    const tracks = [text(3, 'spa'), text(7, 'spa'), text(4, 'eng')];
+    const only = depsWithExtractable([7, 4], ...tracks);
+    await listedEntries(request(), only, await rememberedMemory());
+    // A prewarm would have resolved the target again before the listing answered
+    assert.deepEqual(only.resolved, [TARGET]);
+    assert.deepEqual(only.extractions, []);
+
+    // The next preferred language takes its place
+    const next = depsWithExtractable([7, 4], ...tracks);
+    await listedEntries(
+      request({
+        userData: userData({ preferredSubtitles: ['Spanish', 'English'] }),
+      }),
+      next,
+      await rememberedMemory()
+    );
+    await until(() => next.extractions.length > 0);
+    assert.equal(next.extractions.length, 1);
+    assert.match(next.extractions[0], /:FILE:eng$/);
   });
 
   it('noPreferredLanguageListsButDoesNotPrewarm', async () => {

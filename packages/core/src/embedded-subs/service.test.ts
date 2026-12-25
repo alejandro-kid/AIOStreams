@@ -64,11 +64,11 @@ function gate(): { opened: Promise<void>; open: () => void } {
 const heldAfterHeader = (opened: Promise<void>) => () =>
   fixtureReader((_call, start) => (start === 0 ? sleep(1) : opened));
 
-function headerStore() {
-  const headers = new Map<string, MkvHeader>();
-  return singleFlight<MkvHeader>({
-    getAsync: async (key) => headers.get(key),
-    set: (key, header) => void headers.set(key, header),
+function mapCache<V>() {
+  const values = new Map<string, V>();
+  return singleFlight<V>({
+    getAsync: async (key) => values.get(key),
+    set: (key, value) => void values.set(key, value),
   });
 }
 
@@ -99,7 +99,8 @@ function testDeps(
     ),
     limit: pLimit(2),
     maxExtractions: 2,
-    headers: headerStore(),
+    headers: mapCache<MkvHeader>(),
+    extractable: mapCache<number[]>(),
     headerLimit: pLimit(4),
     noticeAfterMs: 5_000,
     ...rest,
@@ -565,7 +566,7 @@ describe('embedded subtitles service', () => {
 
 describe('listEmbeddedTracks', () => {
   it('listsTheTextTracksOfTheFile', async () => {
-    const tracks = await listEmbeddedTracks('LIST1', testDeps());
+    const { tracks } = await listEmbeddedTracks('LIST1', testDeps());
     assert.deepEqual(
       tracks.map((t) => [t.number, t.language]),
       [
@@ -606,7 +607,12 @@ describe('listEmbeddedTracks', () => {
 
   it('listingDoesNotWaitForAnExtractionOfTheSameFile', async () => {
     const { opened, open } = gate();
-    const deps = testDeps({ reader: heldAfterHeader(opened) });
+    let readers = 0;
+    // Only the extraction, which opens the file first, is held
+    const deps = testDeps({
+      reader: () =>
+        readers++ === 0 ? heldAfterHeader(opened)() : fixtureReader(),
+    });
     let extracted = false;
     const running = serveEmbeddedSubtitle(
       payload({ target: 'LIST4' }),
@@ -614,7 +620,7 @@ describe('listEmbeddedTracks', () => {
     ).then(() => (extracted = true));
     await sleep(20);
     assert.equal(deps.limit.activeCount, 1);
-    assert.equal((await listEmbeddedTracks('LIST4', deps)).length, 2);
+    assert.equal((await listEmbeddedTracks('LIST4', deps)).tracks.length, 2);
     assert.equal(extracted, false);
     open();
     await running;
@@ -624,7 +630,7 @@ describe('listEmbeddedTracks', () => {
     const { opened, open } = gate();
     const deps = testDeps();
     const others = [deps.limit(() => opened), deps.limit(() => opened)];
-    assert.equal((await listEmbeddedTracks('LIST5', deps)).length, 2);
+    assert.equal((await listEmbeddedTracks('LIST5', deps)).tracks.length, 2);
     assert.equal(deps.limit.activeCount, 2);
     open();
     await Promise.all(others);
@@ -683,6 +689,7 @@ describe('listEmbeddedTracks', () => {
 
   it('aHeaderWithoutTracksIsSharedButNotKept', async () => {
     let healthy = false;
+    const none = { tracks: [], extractable: [] };
     const page = new TextEncoder().encode('<html>Try again later</html>');
     const deps = testDeps({
       reader: () => (healthy ? fixtureReader() : { read: async () => page }),
@@ -701,17 +708,17 @@ describe('listEmbeddedTracks', () => {
         listEmbeddedTracks('EMPTY1', bad),
         listEmbeddedTracks('EMPTY1', bad),
       ]),
-      [[], []]
+      [none, none]
     );
     assert.equal(starts.length, 1);
 
-    assert.deepEqual(await listEmbeddedTracks('EMPTY2', deps), []);
+    assert.deepEqual(await listEmbeddedTracks('EMPTY2', deps), none);
     assert.equal(
       await serveEmbeddedSubtitle(payload({ target: 'EMPTY3' }), deps),
       messageSrt('No embedded subtitles in Spanish')
     );
     healthy = true;
-    assert.equal((await listEmbeddedTracks('EMPTY2', deps)).length, 2);
+    assert.equal((await listEmbeddedTracks('EMPTY2', deps)).tracks.length, 2);
     assert.equal(
       await serveEmbeddedSubtitle(payload({ target: 'EMPTY3' }), deps),
       await expectedSpanishSrt()
@@ -750,13 +757,108 @@ describe('listEmbeddedTracks', () => {
     assert.equal(winner, 'gave up');
     open();
     await sleep(20);
-    assert.equal((await listEmbeddedTracks('LIST10', deps)).length, 2);
+    assert.equal((await listEmbeddedTracks('LIST10', deps)).tracks.length, 2);
     assert.equal(starts.filter((start) => start === 0).length, 1);
 
     const before = deps.opened.length;
     prewarmEmbeddedSubtitle(payload({ target: 'WARM6' }), deps);
     await sleep(50);
     assert.equal(deps.opened.length, before + 1);
+  });
+
+  it('listsWhichTracksCanBeExtracted', async () => {
+    const { tracks, extractable } = await listEmbeddedTracks(
+      'CUES1',
+      testDeps()
+    );
+    assert.deepEqual(extractable, [2, 3]);
+
+    // The same tracks with no index to extract them by
+    const header: MkvHeader = {
+      segmentStart: 0,
+      timecodeScaleNs: 1_000_000,
+      tracks,
+    };
+    const deps = testDeps({ headers: { fetch: async () => header } });
+    assert.deepEqual(await listEmbeddedTracks('CUES1', deps), {
+      tracks,
+      extractable: [],
+    });
+  });
+
+  it('twoListingsInARowReadTheCuesOnce', async () => {
+    let reads = 0;
+    const deps = testDeps({
+      reader: () => fixtureReader(async () => void reads++),
+    });
+    const [a, b] = await Promise.all([
+      listEmbeddedTracks('CUES2', deps),
+      listEmbeddedTracks('CUES2', deps),
+    ]);
+    assert.deepEqual(a, b);
+    assert.deepEqual(await listEmbeddedTracks('CUES2', deps), a);
+    // Head, then the header and body of Cues
+    assert.equal(reads, 3);
+  });
+
+  it('listingReadsCuesWithoutAnExtractionSlot', async () => {
+    const { opened, open } = gate();
+    let headerLimited = 0;
+    const deps = testDeps({
+      reader: () =>
+        fixtureReader(async () => {
+          headerLimited += deps.headerLimit.activeCount;
+        }),
+    });
+    const others = [deps.limit(() => opened), deps.limit(() => opened)];
+    const { extractable } = await listEmbeddedTracks('CUES3', deps);
+    assert.deepEqual(extractable, [2, 3]);
+    assert.equal(deps.limit.pendingCount, 0);
+    // Each of the three reads held one header slot
+    assert.equal(headerLimited, 3);
+    open();
+    await Promise.all(others);
+  });
+
+  it('noPrewarmStartsWhileAListingReadsTheCues', async () => {
+    const { opened, open } = gate();
+    const deps = testDeps({ reader: heldAfterHeader(opened) });
+    const listing = listEmbeddedTracks('CUES4', deps);
+    await sleep(20);
+    prewarmEmbeddedSubtitle(payload({ target: 'WARM7' }), deps);
+    await sleep(20);
+    assert.equal(deps.opened.length, 1);
+    open();
+    await listing;
+    prewarmEmbeddedSubtitle(payload({ target: 'WARM7' }), deps);
+    await sleep(50);
+    assert.equal(deps.opened.length, 2);
+  });
+
+  it('aCuesReadThatFailsRejectsWithoutACauseAndIsNotCached', async () => {
+    let fail = true;
+    const deps = testDeps({
+      reader: () =>
+        fixtureReader(async (_call, start) => {
+          if (fail && start !== 0) {
+            throw new Error('failed: https://signed.example/secret');
+          }
+        }),
+    });
+    await assert.rejects(listEmbeddedTracks('CUES5', deps), (e) => {
+      assert.ok(e instanceof EmbeddedSubsError);
+      assert.equal(e.code, 'SOURCE_UNAVAILABLE');
+      assert.doesNotMatch(e.message, /failed|signed\.example|secret/);
+      assert.equal(e.cause, undefined);
+      return true;
+    });
+    fail = false;
+    // The failed listing no longer holds prewarms back
+    prewarmEmbeddedSubtitle(payload({ target: 'WARM8' }), deps);
+    await sleep(50);
+    assert.equal(deps.opened.length, 2);
+    const { extractable } = await listEmbeddedTracks('CUES5', deps);
+    assert.deepEqual(extractable, [2, 3]);
   });
 
   it('aTargetThatIsNotOnRealDebridIsRejected', async () => {

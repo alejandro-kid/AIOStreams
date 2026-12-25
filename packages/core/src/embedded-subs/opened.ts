@@ -114,10 +114,16 @@ async function listOpenedFile(
   if (!target) return { entries: [], reason: 'not remembered' };
 
   const file = { target, apiKey };
-  const tracks = describeTracks(await listEmbeddedTracks(target, deps));
+  const { tracks, extractable } = await listEmbeddedTracks(target, deps);
   if (!tracks.length) return { entries: [], reason: 'no text tracks' };
-  prewarmPreferred(file, tracks, userData, deps);
-  return { entries: tracks.map((entry) => toSubtitle(file, entry, baseUrl)) };
+  // Dropped only once described: a main entry's URL serves its language's main
+  // track, so no other track may take that place
+  const listed = describeTracks(tracks).filter((entry) =>
+    extractable.includes(entry.track)
+  );
+  if (!listed.length) return { entries: [], reason: 'no extractable tracks' };
+  prewarmPreferred(file, listed, userData, deps);
+  return { entries: listed.map((entry) => toSubtitle(file, entry, baseUrl)) };
 }
 
 /** Never the message: it could quote a signed URL. */
@@ -149,7 +155,7 @@ async function withinBudget(
 /**
  * One entry per embedded text track of the opened file; never rejects, none when
  * it can't tell. A read that outlasts the budget goes on, so the next request
- * finds the header cached.
+ * finds what it read cached.
  */
 export async function listOpenedStreamSubtitles(
   request: OpenedRequest,

@@ -4,6 +4,7 @@ import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { deflateSync } from 'node:zlib';
 import {
+  extractableTextTracks,
   extractEmbeddedSubtitle,
   readHeader,
   textTracks,
@@ -75,8 +76,14 @@ function zlibTrackFile(frames: Uint8Array[]): RangeReader {
   return zlibTracksFile([frames]);
 }
 
-/** The same with one Spanish track per entry, numbered from 1. */
-function zlibTracksFile(framesByTrack: Uint8Array[][]): RangeReader {
+/**
+ * The same with one Spanish track per entry, numbered from 1. The tracks in
+ * `bzlib` claim that compression, which the reader doesn't decode.
+ */
+function zlibTracksFile(
+  framesByTrack: Uint8Array[][],
+  bzlib: number[] = []
+): RangeReader {
   const tracks = ebml(
     [0x16, 0x54, 0xae, 0x6b],
     ...framesByTrack.map((_, i) =>
@@ -88,7 +95,13 @@ function zlibTracksFile(framesByTrack: Uint8Array[][]): RangeReader {
         ebml([0x22, 0xb5, 0x9c], ascii('spa')),
         ebml(
           [0x6d, 0x80],
-          ebml([0x62, 0x40], ebml([0x50, 0x34], ebml([0x42, 0x54], [0])))
+          ebml(
+            [0x62, 0x40],
+            ebml(
+              [0x50, 0x34],
+              ebml([0x42, 0x54], [bzlib.includes(i + 1) ? 1 : 0])
+            )
+          )
         )
       )
     )
@@ -229,18 +242,26 @@ function distantTracksFile(voidBytes: number): Probe {
 const deflated = (text: string) =>
   new Uint8Array(deflateSync(new TextEncoder().encode(text)));
 
+/** The fixture with a Cues element of unknown size, which the reader refuses. */
+const oversizeCuesReader = () =>
+  memoryReader((_s, length, bytes) => {
+    const isCues =
+      length === 16 && [0x1c, 0x53, 0xbb, 0x6b].every((b, i) => bytes[i] === b);
+    if (!isCues) return bytes;
+    // unknown-size marker: 8-byte vint with every value bit set
+    return Uint8Array.from([
+      0x1c, 0x53, 0xbb, 0x6b, 0x01, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+    ]);
+  });
+
+const extractableNumbers = async (reader: RangeReader) =>
+  (await extractableTextTracks(reader, await readHeader(reader))).map(
+    (t) => t.number
+  );
+
 describe('extractEmbeddedSubtitle', () => {
   it('rejectsOversizeIndexElement', async () => {
-    const reader = memoryReader((_s, length, bytes) => {
-      const isCues =
-        length === 16 &&
-        [0x1c, 0x53, 0xbb, 0x6b].every((b, i) => bytes[i] === b);
-      if (!isCues) return bytes;
-      // unknown-size marker: 8-byte vint with every value bit set
-      return Uint8Array.from([
-        0x1c, 0x53, 0xbb, 0x6b, 0x01, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
-      ]);
-    });
+    const reader = oversizeCuesReader();
     const out = await extractEmbeddedSubtitle(reader, { iso6392: 'spa' });
     assert.equal(out.kind, 'incomplete-index');
     assert.ok(reader.calls.every((c) => c.length <= 8 * 1024 * 1024));
@@ -410,6 +431,66 @@ describe('extractEmbeddedSubtitle', () => {
     );
     assert.equal(outcome.kind, 'subtitles');
     assert.ok(reader.calls.every((c) => c.start !== 0));
+  });
+});
+
+describe('extractableTextTracks', () => {
+  it('aNormalFileListsEveryTextTrackAsExtractable', async () => {
+    const reader = memoryReader();
+    assert.deepEqual(await extractableNumbers(reader), [2, 3]);
+    // Head, then the header and body of Cues, once for both tracks
+    assert.equal(reader.calls.length, 3);
+  });
+
+  it('aTrackWithAnUnsupportedEncodingIsNotExtractable', async () => {
+    const reader = zlibTracksFile([[deflated('A')], [deflated('B')]], [2]);
+    assert.deepEqual(await extractableNumbers(reader), [1]);
+  });
+
+  it('aFileWithoutCuesHasNoExtractableTrack', async () => {
+    const reader = distantTracksFile(100);
+    assert.equal(textTracks(await readHeader(reader)).length, 1);
+    assert.deepEqual(await extractableNumbers(reader), []);
+  });
+
+  it('aFileWhoseCuesCannotBeParsedHasNoExtractableTrack', async () => {
+    assert.deepEqual(await extractableNumbers(oversizeCuesReader()), []);
+  });
+
+  it('aTrackWithASparseCueIndexIsNotExtractable', async () => {
+    assert.deepEqual(
+      await extractableNumbers(memoryReader(withTwoHourDuration)),
+      []
+    );
+  });
+
+  it('aFailedCuesReadPropagates', async () => {
+    const header = await readHeader(memoryReader());
+    await assert.rejects(
+      extractableTextTracks(
+        { read: () => Promise.reject(new Error('network down')) },
+        header
+      ),
+      /network down/
+    );
+  });
+
+  it('listingAndExtractionAgree', async () => {
+    // Track 2 is refused by its encoding in one file, by its empty index in the other
+    const files = [
+      zlibTracksFile([[deflated('A')], [deflated('B')]], [2]),
+      zlibTracksFile([[deflated('A')], []]),
+    ];
+    for (const reader of files) {
+      const listed = await extractableNumbers(reader);
+      assert.deepEqual(listed, [1]);
+      for (const { number: track } of textTracks(await readHeader(reader))) {
+        const { kind } = await extractEmbeddedSubtitle(reader, { track });
+        const refused =
+          kind === 'unsupported-encoding' || kind === 'incomplete-index';
+        assert.equal(listed.includes(track), !refused, `track ${track}`);
+      }
+    }
   });
 });
 

@@ -94,6 +94,7 @@ async function listing(readHeader: () => Promise<MkvHeader>) {
     limit: pLimit(2),
     maxExtractions: 2,
     headers: { fetch: readHeader },
+    extractable: { fetch: async () => HEADER.tracks.map((t) => t.number) },
     headerLimit: pLimit(4),
     noticeAfterMs: 5_000,
   };

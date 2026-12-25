@@ -21,6 +21,7 @@ import {
   noticeSrt,
 } from './domain.js';
 import {
+  extractableTextTracks,
   extractEmbeddedSubtitle,
   readHeader,
   textTracks,
@@ -38,10 +39,10 @@ import {
 const logger = createLogger('embedded-subs');
 
 const MAX_CONCURRENT_EXTRACTIONS = 2;
-// Header reads are a few KB each; the cap only protects Real-Debrid from bursts
+// Header and index reads are small; the cap only protects Real-Debrid from bursts
 const MAX_CONCURRENT_HEADER_READS = 4;
-const MAX_CACHED_HEADERS = 500;
-const HEADER_TTL_SECONDS = 6 * 60 * 60;
+const MAX_CACHED_FILES = 500;
+const FILE_TTL_SECONDS = 6 * 60 * 60;
 const CACHE_MEM_BYTES = 8 * 1024 * 1024;
 const CACHE_DISK_BYTES = 256 * 1024 * 1024;
 const API_KEY_HASH_CHARS = 16;
@@ -55,7 +56,12 @@ export interface EmbeddedSubsDeps {
   maxExtractions: number;
   /** File headers by RD download id, shared by listings and extractions. */
   headers: SingleFlightCache<MkvHeader>;
-  /** Separate from `limit`, so a listing never waits for an extraction. */
+  /** Numbers of the tracks that can be extracted, by RD download id. */
+  extractable: SingleFlightCache<number[]>;
+  /**
+   * For header and index reads. Separate from `limit`, so a listing never waits
+   * for an extraction.
+   */
   headerLimit: LimitFunction;
   noticeAfterMs: number;
 }
@@ -155,6 +161,13 @@ class EmptyHeader extends Error {
   }
 }
 
+/** `read`, failing without its cause: request errors may quote the signed URL. */
+function orUnavailable<T>(read: Promise<T>, message: string): Promise<T> {
+  return read.catch(() => {
+    throw new EmbeddedSubsError('SOURCE_UNAVAILABLE', message);
+  });
+}
+
 /**
  * The file's header, from the cache or one shared read. One without tracks is
  * not kept: it may come from an error page served in place of the file.
@@ -165,13 +178,10 @@ function fileHeader(
   deps: EmbeddedSubsDeps
 ): Promise<MkvHeader> {
   const read = async () => {
-    const header = await readHeader(reader).catch(() => {
-      // The cause is dropped: request errors may quote the signed URL
-      throw new EmbeddedSubsError(
-        'SOURCE_UNAVAILABLE',
-        'the file header could not be read'
-      );
-    });
+    const header = await orUnavailable(
+      readHeader(reader),
+      'the file header could not be read'
+    );
     if (header.tracks.length === 0) throw new EmptyHeader(header);
     return header;
   };
@@ -183,19 +193,51 @@ function fileHeader(
     });
 }
 
+/** Numbers of the extractable tracks, from the cache or one shared index read. */
+function extractableTracks(
+  id: string,
+  reader: RangeReader,
+  header: MkvHeader,
+  deps: EmbeddedSubsDeps
+): Promise<number[]> {
+  const read = async () => {
+    const tracks = await orUnavailable(
+      extractableTextTracks(reader, header),
+      'the file index could not be read'
+    );
+    return tracks.map((t) => t.number);
+  };
+  return deps.extractable.fetch(id, () => deps.headerLimit(read));
+}
+
+export interface EmbeddedTracks {
+  /** Every text track, in file order: what `describeTracks` must see. */
+  tracks: MkvTrack[];
+  /** Track numbers that can be extracted. */
+  extractable: number[];
+}
+
 /**
  * Text tracks of the file behind `target`; rejects with EmbeddedSubsError when
  * it can't be reached. Never waits for an extraction. A caller may stop
- * waiting: the read goes on and its header stays cached.
+ * waiting: the reads go on and their results stay cached.
  */
 export async function listEmbeddedTracks(
   target: string,
   deps: EmbeddedSubsDeps
-): Promise<MkvTrack[]> {
+): Promise<EmbeddedTracks> {
   requestsInFlight++;
   try {
     const { direct, id } = await resolveFile(target, deps);
-    return textTracks(await fileHeader(id, deps.openReader(direct), deps));
+    const reader = deps.openReader(direct);
+    const header = await fileHeader(id, reader, deps);
+    const tracks = textTracks(header);
+    // Nothing to look up, and an empty header must leave nothing cached
+    if (tracks.length === 0) return { tracks, extractable: [] };
+    return {
+      tracks,
+      extractable: await extractableTracks(id, reader, header, deps),
+    };
   } finally {
     requestsInFlight--;
   }
@@ -347,20 +389,18 @@ function startPrewarm(
   });
 }
 
-function headerCache(): SingleFlightCache<MkvHeader> {
-  const store = Cache.getInstance<string, MkvHeader>(
-    'embedded-subs-headers',
-    MAX_CACHED_HEADERS,
-    'memory'
-  );
+/** What is known of each file, in memory. */
+function fileCache<V>(name: string): SingleFlightCache<V> {
+  const store = Cache.getInstance<string, V>(name, MAX_CACHED_FILES, 'memory');
   return singleFlight({
     getAsync: (id) => store.get(id),
-    set: (id, header) => void store.set(id, header, HEADER_TTL_SECONDS),
+    set: (id, value) => void store.set(id, value, FILE_TTL_SECONDS),
   });
 }
 
 let cache: SingleFlightCache<string> | undefined;
 let headers: SingleFlightCache<MkvHeader> | undefined;
+let extractable: SingleFlightCache<number[]> | undefined;
 const limit = pLimit(MAX_CONCURRENT_EXTRACTIONS);
 const headerLimit = pLimit(MAX_CONCURRENT_HEADER_READS);
 
@@ -377,7 +417,8 @@ export function defaultEmbeddedSubsDeps(clientIp?: string): EmbeddedSubsDeps {
       sizeOf: (v) => Buffer.byteLength(v, 'utf8'),
     })
   );
-  headers ??= headerCache();
+  headers ??= fileCache('embedded-subs-headers');
+  extractable ??= fileCache('embedded-subs-extractable');
   return {
     resolveTarget: resolveDirectUrl(clientIp),
     openReader: (url) => createHttpRangeReader(url, { clientIp }),
@@ -385,6 +426,7 @@ export function defaultEmbeddedSubsDeps(clientIp?: string): EmbeddedSubsDeps {
     limit,
     maxExtractions: MAX_CONCURRENT_EXTRACTIONS,
     headers,
+    extractable,
     headerLimit,
     noticeAfterMs: NOTICE_AFTER_MS,
   };
