@@ -125,30 +125,52 @@ async function resolveFile(
   target: string,
   deps: EmbeddedSubsDeps
 ): Promise<{ direct: string; id: string }> {
-  const direct = await deps.resolveTarget(target);
+  const direct = await deps.resolveTarget(target).catch(() => {
+    // The cause is dropped: resolver errors may quote the signed URL
+    throw new EmbeddedSubsError(
+      'SOURCE_UNAVAILABLE',
+      'the target could not be resolved'
+    );
+  });
   if (!direct) throw new EmbeddedSubsError('SOURCE_UNAVAILABLE');
   const id = parseRdDownloadId(direct);
   if (!id) throw new EmbeddedSubsError('NOT_REAL_DEBRID');
   return { direct, id };
 }
 
-/** The file's header, from the cache or one shared read. */
+/** A header with no tracks; thrown only so the cache doesn't keep it. */
+class EmptyHeader extends Error {
+  constructor(readonly header: MkvHeader) {
+    super('empty header');
+  }
+}
+
+/**
+ * The file's header, from the cache or one shared read. One without tracks is
+ * not kept: it may come from an error page served in place of the file.
+ */
 function fileHeader(
   id: string,
   reader: RangeReader,
   deps: EmbeddedSubsDeps
 ): Promise<MkvHeader> {
-  return deps.headers.fetch(id, () =>
-    deps.headerLimit(() =>
-      readHeader(reader).catch(() => {
-        // The cause is dropped: request errors may quote the signed URL
-        throw new EmbeddedSubsError(
-          'SOURCE_UNAVAILABLE',
-          'the file header could not be read'
-        );
-      })
-    )
-  );
+  const read = async () => {
+    const header = await readHeader(reader).catch(() => {
+      // The cause is dropped: request errors may quote the signed URL
+      throw new EmbeddedSubsError(
+        'SOURCE_UNAVAILABLE',
+        'the file header could not be read'
+      );
+    });
+    if (header.tracks.length === 0) throw new EmptyHeader(header);
+    return header;
+  };
+  return deps.headers
+    .fetch(id, () => deps.headerLimit(read))
+    .catch((e: unknown) => {
+      if (e instanceof EmptyHeader) return e.header;
+      throw e;
+    });
 }
 
 /**

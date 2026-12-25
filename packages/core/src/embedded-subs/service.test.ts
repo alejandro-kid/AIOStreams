@@ -624,6 +624,84 @@ describe('listEmbeddedTracks', () => {
     assert.equal(deps.opened.length, 2);
   });
 
+  it('aHeaderWithoutTracksIsSharedButNotKept', async () => {
+    let healthy = false;
+    const page = new TextEncoder().encode('<html>Try again later</html>');
+    const deps = testDeps({
+      reader: () => (healthy ? fixtureReader() : { read: async () => page }),
+    });
+    const starts: number[] = [];
+    const bad = testDeps({
+      reader: () => ({
+        read: async (start) => {
+          starts.push(start);
+          return page;
+        },
+      }),
+    });
+    assert.deepEqual(
+      await Promise.all([
+        listEmbeddedTracks('EMPTY1', bad),
+        listEmbeddedTracks('EMPTY1', bad),
+      ]),
+      [[], []]
+    );
+    assert.equal(starts.length, 1);
+
+    assert.deepEqual(await listEmbeddedTracks('EMPTY2', deps), []);
+    assert.equal(
+      await serveEmbeddedSubtitle(payload({ target: 'EMPTY3' }), deps),
+      messageSrt('No embedded subtitles in Spanish')
+    );
+    healthy = true;
+    assert.equal((await listEmbeddedTracks('EMPTY2', deps)).length, 2);
+    assert.equal(
+      await serveEmbeddedSubtitle(payload({ target: 'EMPTY3' }), deps),
+      await expectedSpanishSrt()
+    );
+  });
+
+  it('aThrowingResolverIsRejectedWithoutItsMessage', async () => {
+    const deps = testDeps({
+      resolveTarget: async () => {
+        throw new Error('failed: https://signed.example/secret');
+      },
+    });
+    await assert.rejects(listEmbeddedTracks('LIST9', deps), (e) => {
+      assert.ok(e instanceof EmbeddedSubsError);
+      assert.equal(e.code, 'SOURCE_UNAVAILABLE');
+      assert.doesNotMatch(e.message, /failed|signed\.example|secret/);
+      assert.equal(e.cause, undefined);
+      return true;
+    });
+  });
+
+  it('aListingItsCallerGaveUpOnStillCachesTheHeaderAndReleasesPrewarms', async () => {
+    const { opened, open } = gate();
+    const starts: number[] = [];
+    const deps = testDeps({
+      reader: () =>
+        fixtureReader(async (_call, start) => {
+          starts.push(start);
+          await opened;
+        }),
+    });
+    const winner = await Promise.race([
+      listEmbeddedTracks('LIST10', deps),
+      sleep(10).then(() => 'gave up'),
+    ]);
+    assert.equal(winner, 'gave up');
+    open();
+    await sleep(20);
+    assert.equal((await listEmbeddedTracks('LIST10', deps)).length, 2);
+    assert.equal(starts.filter((start) => start === 0).length, 1);
+
+    const before = deps.opened.length;
+    prewarmEmbeddedSubtitle(payload({ target: 'WARM6' }), deps);
+    await sleep(50);
+    assert.equal(deps.opened.length, before + 1);
+  });
+
   it('aTargetThatIsNotOnRealDebridIsRejected', async () => {
     const cases = [
       ['https://example.com/file.mkv', 'NOT_REAL_DEBRID'],
