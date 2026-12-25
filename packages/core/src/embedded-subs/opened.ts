@@ -37,6 +37,8 @@ export interface OpenedRequest {
   /** Name of the opened file, as the listing gave it. */
   filename?: string;
   baseUrl: string;
+  /** How long the caller can wait; `LISTING_BUDGET_MS` by default. */
+  budgetMs?: number;
 }
 
 export interface OpenedSubtitles {
@@ -151,8 +153,7 @@ async function withinBudget(
 export async function listOpenedStreamSubtitles(
   request: OpenedRequest,
   deps?: EmbeddedSubsDeps,
-  memory?: PlaybackMemory,
-  budgetMs: number = LISTING_BUDGET_MS
+  memory?: PlaybackMemory
 ): Promise<OpenedSubtitles> {
   // Around everything, as the caller answers with other addons' subtitles too
   try {
@@ -174,7 +175,7 @@ export async function listOpenedStreamSubtitles(
       entries,
       timedOut = false,
       reason,
-    } = await withinBudget(listing, budgetMs);
+    } = await withinBudget(listing, request.budgetMs ?? LISTING_BUDGET_MS);
     logger.debug(
       { entries: entries.length, reason, durationMs: Date.now() - startedAt },
       'listed embedded subtitles of the opened stream'

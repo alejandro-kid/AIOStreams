@@ -41,6 +41,15 @@ describe('subtitles looked up for a version', () => {
     assert.equal(needsSubtitleLookup(source), false);
   });
 
+  it('aSecondTimeoutIsTheLast', () => {
+    const source = record();
+    mergeFileSubtitles(source, [subtitle('a')], true);
+    assert.equal(needsSubtitleLookup(source), true);
+    mergeFileSubtitles(source, [subtitle('a')], true);
+    assert.equal(needsSubtitleLookup(source), false);
+    assert.deepEqual(ids(source), ['a']);
+  });
+
   it('aNoticeIsNeverLookedUp', () => {
     assert.equal(needsSubtitleLookup(record({ notice: true })), false);
   });

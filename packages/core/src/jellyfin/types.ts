@@ -102,7 +102,7 @@ export interface MediaSourceRecord {
   parsedFile?: ParsedFile;
   subtitles: SubtitleTrack[];
   subtitlesEnriched?: boolean;
-  /** That lookup ran out of time for the file's own tracks, so the next one repeats it. */
+  /** The first lookup ran out of time for the file's own tracks: one more is allowed. */
   subtitlesTimedOut?: boolean;
   mediaInfo?: MediaInfoIdentity;
   videoHash?: string;

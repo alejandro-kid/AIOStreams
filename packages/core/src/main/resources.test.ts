@@ -3,13 +3,17 @@ import assert from 'node:assert/strict';
 import pLimit from 'p-limit';
 import type { Subtitle, UserData } from '../db/schemas.js';
 import type { MkvHeader } from '../embedded-subs/extract.js';
-import { listOpenedStreamSubtitles } from '../embedded-subs/opened.js';
+import {
+  LISTING_BUDGET_MS,
+  listOpenedStreamSubtitles,
+} from '../embedded-subs/opened.js';
 import {
   playbackKey,
   playbackMemory,
   type PlaybackMemory,
 } from '../embedded-subs/playback-memory.js';
 import type { EmbeddedSubsDeps } from '../embedded-subs/service.js';
+import { JELLYFIN_EMBEDDED_BUDGET_MS } from '../jellyfin/subtitles.js';
 import { constants } from '../utils/index.js';
 import { getSubtitles } from './resources.js';
 import type { AIOStreamsContext } from './types.js';
@@ -81,7 +85,7 @@ async function rememberedMemory(): Promise<PlaybackMemory> {
 }
 
 /** The real listing over a file whose header is read by `readHeader`. */
-async function listing(readHeader: () => Promise<MkvHeader>, budgetMs = 1000) {
+async function listing(readHeader: () => Promise<MkvHeader>) {
   const deps: EmbeddedSubsDeps = {
     resolveTarget: async () =>
       'https://x1.download.real-debrid.com/d/FILE/f.mkv',
@@ -95,7 +99,7 @@ async function listing(readHeader: () => Promise<MkvHeader>, budgetMs = 1000) {
   };
   const memory = await rememberedMemory();
   return (request: Parameters<typeof listOpenedStreamSubtitles>[0]) =>
-    listOpenedStreamSubtitles(request, deps, memory, budgetMs);
+    listOpenedStreamSubtitles(request, deps, memory);
 }
 
 const ids = (subtitles: Subtitle[]) => subtitles.map((s) => s.id);
@@ -114,6 +118,7 @@ describe('getSubtitles with embedded subtitles on', () => {
       'series',
       ID,
       EXTRAS,
+      undefined,
       await listing(async () => HEADER)
     );
     assert.deepEqual(ids(res.data), ['addon-1', 'embedded-fra']);
@@ -127,6 +132,7 @@ describe('getSubtitles with embedded subtitles on', () => {
       'series',
       ID,
       EXTRAS,
+      undefined,
       await listing(async () => {
         throw new Error('network down');
       })
@@ -146,6 +152,7 @@ describe('getSubtitles with embedded subtitles on', () => {
       'series',
       ID,
       EXTRAS,
+      undefined,
       await listing(async () => HEADER)
     );
     assert.deepEqual(ids(res.data), ['addon-1']);
@@ -157,9 +164,30 @@ describe('getSubtitles with embedded subtitles on', () => {
       'series',
       ID,
       EXTRAS,
-      await listing(() => new Promise(() => {}), 10)
+      10,
+      await listing(() => new Promise(() => {}))
     );
     assert.deepEqual(ids(res.data), ['addon-1']);
     assert.equal(res.embeddedTimedOut, true);
+  });
+
+  it('passesOnTheBudgetOnlyWhenTheCallerSetsOne', async () => {
+    const budgets: (number | undefined)[] = [];
+    const listEmbedded: typeof listOpenedStreamSubtitles = async (request) => {
+      budgets.push(request.budgetMs);
+      return { entries: [], timedOut: false };
+    };
+    for (const budgetMs of [undefined, JELLYFIN_EMBEDDED_BUDGET_MS]) {
+      await getSubtitles(
+        context(userData()),
+        'series',
+        ID,
+        EXTRAS,
+        budgetMs,
+        listEmbedded
+      );
+    }
+    assert.deepEqual(budgets, [undefined, 3000]);
+    assert.equal(LISTING_BUDGET_MS, 8000);
   });
 });

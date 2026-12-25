@@ -1163,6 +1163,8 @@ export async function getSubtitles(
   type: string,
   id: string,
   extras?: string,
+  /** How long to wait for the opened file's embedded tracks. */
+  embeddedBudgetMs?: number,
   listEmbedded = listOpenedStreamSubtitles
 ): Promise<SubtitlesResponse> {
   logger.debug({ type, id, extras }, 'handling subtitle request');
@@ -1184,6 +1186,7 @@ export async function getSubtitles(
     id,
     filename: parsedExtras.filename,
     baseUrl: appConfig.bootstrap.baseUrl,
+    budgetMs: embeddedBudgetMs,
   });
 
   await Promise.all(

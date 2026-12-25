@@ -107,8 +107,13 @@ export class AIOStreams {
     return _getMeta(this.ctx, type, id);
   }
 
-  public async getSubtitles(type: string, id: string, extras?: string) {
-    return _getSubtitles(this.ctx, type, id, extras);
+  public async getSubtitles(
+    type: string,
+    id: string,
+    extras?: string,
+    embeddedBudgetMs?: number
+  ) {
+    return _getSubtitles(this.ctx, type, id, extras, embeddedBudgetMs);
   }
 
   public async getAddonCatalog(type: string, id: string) {

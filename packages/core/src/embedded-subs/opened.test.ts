@@ -314,10 +314,9 @@ describe('embedded subtitles of the opened stream', () => {
       });
       assert.deepEqual(
         await embeddedSubtitlesOfOpenedStream(
-          request(),
+          request({ budgetMs: 10 }),
           deps,
-          await rememberedMemory(),
-          10
+          await rememberedMemory()
         ),
         []
       );
@@ -343,7 +342,11 @@ describe('embedded subtitles of the opened stream', () => {
     });
     const memory = await rememberedMemory();
     assert.deepEqual(
-      await embeddedSubtitlesOfOpenedStream(request(), deps, memory, 20),
+      await embeddedSubtitlesOfOpenedStream(
+        request({ budgetMs: 20 }),
+        deps,
+        memory
+      ),
       []
     );
     assert.deepEqual(deps.extractions, []);
@@ -369,10 +372,9 @@ describe('embedded subtitles of the opened stream', () => {
     ) =>
       (
         await listOpenedStreamSubtitles(
-          request(),
+          request({ budgetMs }),
           testDeps({ headers: { fetch } }),
-          await rememberedMemory(),
-          budgetMs
+          await rememberedMemory()
         )
       ).timedOut;
     const header = { segmentStart: 0, timecodeScaleNs: 1_000_000, tracks: [] };

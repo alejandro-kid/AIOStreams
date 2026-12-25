@@ -7,6 +7,12 @@ import type {
   SubtitleTrack,
 } from './types.js';
 
+/**
+ * How long a listing of the file's embedded tracks may hold up PlaybackInfo,
+ * which a client waits for before it plays.
+ */
+export const JELLYFIN_EMBEDDED_BUDGET_MS = 3000;
+
 export type SubtitleFormat = 'vtt' | 'srt' | 'ass' | 'json';
 
 /* Memos hold every track, so flags are only stored when set. */
@@ -55,7 +61,8 @@ export function needsSubtitleLookup(record: MediaSourceRecord): boolean {
 
 /**
  * Appends what a lookup for the version's file found, never moving a track:
- * clients name them by position. Returns how many were new.
+ * clients name them by position. Returns how many were new. A lookup that ran out
+ * of time is repeated once, so an always slow file stops costing a wait.
  */
 export function mergeFileSubtitles(
   record: MediaSourceRecord,
@@ -71,7 +78,8 @@ export function mergeFileSubtitles(
     added++;
   }
   record.subtitlesEnriched = true;
-  record.subtitlesTimedOut = timedOut || undefined;
+  record.subtitlesTimedOut =
+    (timedOut && !record.subtitlesTimedOut) || undefined;
   return added;
 }
 

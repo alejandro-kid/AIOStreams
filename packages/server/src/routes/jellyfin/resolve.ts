@@ -12,6 +12,7 @@ import {
   FULL_SUPPORT,
   requestLockType,
   isPlayable,
+  JELLYFIN_EMBEDDED_BUDGET_MS,
   mergeFileSubtitles,
   needsSubtitleLookup,
   resolveMarkerId as markerIdFor,
@@ -455,7 +456,12 @@ export async function enrichSourceSubtitles(
 
   const engine = await ctx.engine();
   const res = await engine
-    .getSubtitles(memo.type, memo.videoId, extras || undefined)
+    .getSubtitles(
+      memo.type,
+      memo.videoId,
+      extras || undefined,
+      JELLYFIN_EMBEDDED_BUDGET_MS
+    )
     .catch((error) => {
       logger.debug(
         {
