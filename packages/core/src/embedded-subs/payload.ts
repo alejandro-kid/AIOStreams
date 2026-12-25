@@ -19,6 +19,8 @@ export interface EmbeddedSubsPayload {
   iso6392: string;
   name: string;
   apiKey: string;
+  /** 1-based index of the exact track to extract; absent means the first match. */
+  track?: number;
 }
 
 /** `https://<x>.download.real-debrid.com/d/<ID>/<name>` -> `<ID>` */
@@ -50,8 +52,10 @@ export function decodeEmbeddedSubsPayload(s: string): EmbeddedSubsPayload {
     throw new EmbeddedSubsError('BAD_PAYLOAD');
   }
   if (!isPayload(p)) throw new EmbeddedSubsError('BAD_PAYLOAD');
-  const { target, iso6392, name, apiKey } = p;
-  return { target, iso6392, name, apiKey };
+  const { target, iso6392, name, apiKey, track } = p;
+  return track === undefined
+    ? { target, iso6392, name, apiKey }
+    : { target, iso6392, name, apiKey, track };
 }
 
 function isPayload(p: unknown): p is EmbeddedSubsPayload {
@@ -60,6 +64,10 @@ function isPayload(p: unknown): p is EmbeddedSubsPayload {
     typeof o?.target === 'string' &&
     typeof o.iso6392 === 'string' &&
     typeof o.name === 'string' &&
-    typeof o.apiKey === 'string'
+    typeof o.apiKey === 'string' &&
+    (o.track === undefined ||
+      (typeof o.track === 'number' &&
+        Number.isInteger(o.track) &&
+        o.track >= 1))
   );
 }

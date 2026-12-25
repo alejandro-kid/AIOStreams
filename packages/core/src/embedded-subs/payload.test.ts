@@ -27,6 +27,26 @@ describe('embedded subtitles payload', () => {
     assert.deepEqual(decodeEmbeddedSubsPayload(encoded), payload);
   });
 
+  it('roundTripsATrackNumber', () => {
+    const withTrack: EmbeddedSubsPayload = { ...payload, track: 7 };
+    const encoded = encodeEmbeddedSubsPayload(withTrack);
+    assert.deepEqual(decodeEmbeddedSubsPayload(encoded), withTrack);
+  });
+
+  it('aPayloadWithoutTrackDecodesAsBefore', () => {
+    const decoded = decodeEmbeddedSubsPayload(
+      encodeEmbeddedSubsPayload(payload)
+    );
+    assert.equal('track' in decoded, false);
+  });
+
+  it('rejectsATrackThatIsNotAPositiveInteger', () => {
+    for (const track of [0, -1, 1.5, '3']) {
+      const bad = encryptString(JSON.stringify({ ...payload, track })).data!;
+      assert.throws(() => decodeEmbeddedSubsPayload(bad), isBadPayload);
+    }
+  });
+
   it('badPayload', () => {
     assert.throws(
       () => decodeEmbeddedSubsPayload('not-a-payload'),
