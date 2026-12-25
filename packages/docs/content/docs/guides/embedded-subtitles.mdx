@@ -17,12 +17,32 @@ Under **Also in the list**, find the **Embedded Subtitles** card and turn on
 **Enable**. The option is off by default; with it
 off, nothing changes in your streams.
 
+<Callout type="warn">
+  If you had no subtitle addon configured before, reinstall AIOStreams in
+  Stremio after enabling this, even if you had already enabled it in an earlier
+  version. Stremio only starts asking an addon for subtitles once it is
+  reinstalled, so until then no embedded subtitles appear.
+</Callout>
+
 ## What to expect
 
-- Streams get up to three extra subtitle tracks, labelled
-  `<Language> (embedded)`. The languages are your preferred subtitle
-  languages, in your preferred order; if that list is empty, your preferred
-  languages are used instead.
+- The subtitles appear when you open a stream, not in the stream list.
+  AIOStreams then reads which tracks the file has and lists every text track,
+  whatever its language.
+- The main track of each language appears under that language, next to the
+  subtitles of your other addons. If a language has both a full and a forced
+  track, the main one is the full track.
+- Any other track in the same language gets its own named group, such as
+  `Spanish – Latino (embedded)` or `English – Signs & Songs (embedded)`. The
+  name comes from the file; a track without one is called `Forced` or given a
+  number. Tracks with no recognisable language are listed as `Unknown`.
+- If reading the file takes longer than 8 seconds, the menu opens without its
+  embedded subtitles. Open the stream again to see them.
+- If the entries are missing when you resume something from your library, load
+  its stream list again and reopen the stream.
+- One track is prepared in advance when you open a stream: the first of your
+  preferred subtitle languages that the file has, looking at the first three. If
+  that list is empty, your preferred languages are used instead.
 - The first time you select a track for an episode, extraction takes about a
   minute, and the subtitles appear when it finishes. If it takes longer than
   75 seconds, the track shows a notice saying the subtitles are being
@@ -31,7 +51,9 @@ off, nothing changes in your streams.
 - Films can take longer. They show the same notice while they are prepared.
 - Roughly one file in three cannot be extracted quickly. Those show the
   message "Embedded subtitles in this file can't be extracted quickly".
-- If the file has no track in a language, the track shows "No embedded
+- A few streams don't tell AIOStreams their filename. Those get one entry for
+  each of your first three preferred languages instead, without checking the
+  file. If the file has no track in that language, the entry shows "No embedded
   subtitles in `<Language>`".
 
 ## Limits
