@@ -19,7 +19,7 @@ export interface EmbeddedSubsPayload {
   iso6392: string;
   name: string;
   apiKey: string;
-  /** 1-based index of the exact track to extract; absent means the first match. */
+  /** Matroska track number (`MkvTrack.number`) to extract; absent means the first match. */
   track?: number;
 }
 

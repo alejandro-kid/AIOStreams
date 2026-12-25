@@ -3,12 +3,18 @@ import assert from 'node:assert/strict';
 import type { ParsedStream, UserData } from '../db/schemas.js';
 import { constants } from '../utils/index.js';
 import {
-  addEmbeddedSubtitleTracks,
   buildEmbeddedSubtitleUrl,
+  embeddedSubsApiKey,
   firstEligiblePayload,
   prewarmEmbeddedSubtitles,
+  rememberEmbeddedStreams,
 } from './inject.js';
 import { decodeEmbeddedSubsPayload } from './payload.js';
+import {
+  playbackKey,
+  type PlaybackMemory,
+  type PlaybackTargets,
+} from './playback-memory.js';
 
 const BASE_URL = 'https://aio.example.com';
 
@@ -37,6 +43,25 @@ function userData(over: Record<string, unknown> = {}): UserData {
   } as unknown as UserData;
 }
 
+function spyMemory() {
+  const calls: { key: string; targets: PlaybackTargets }[] = [];
+  const memory: PlaybackMemory = {
+    remember: async (key, targets) => {
+      calls.push({ key, targets });
+    },
+    recall: async () => undefined,
+  };
+  return { memory, calls };
+}
+
+function list(
+  streams: ParsedStream[],
+  data: UserData = userData(),
+  memory: PlaybackMemory = spyMemory().memory
+): ParsedStream[] {
+  return rememberEmbeddedStreams(streams, data, 'tt1:1:2', BASE_URL, memory);
+}
+
 describe('embedded subtitles listing', () => {
   it('buildsSubtitleUrl', () => {
     assert.equal(
@@ -45,102 +70,146 @@ describe('embedded subtitles listing', () => {
     );
   });
 
-  it('offReturnsSameArray', () => {
-    const streams = [stream()];
-    const before = structuredClone(streams);
-    const out = addEmbeddedSubtitleTracks(
-      streams,
-      userData({ embeddedSubtitles: false }),
-      BASE_URL
+  it('remembersEveryEligibleStreamByFilename', () => {
+    const { memory, calls } = spyMemory();
+    list(
+      [
+        stream({ url: 'https://example.com/a', filename: 'a.mkv' }),
+        stream({ url: 'https://example.com/mp4', filename: 'c.mp4' }),
+        stream({ url: 'https://example.com/b', filename: 'b.mkv' }),
+      ],
+      userData(),
+      memory
     );
-    assert.equal(out, streams);
-    assert.deepEqual(out, before);
+    assert.deepEqual(calls, [
+      {
+        key: playbackKey('rd-key', 'tt1:1:2'),
+        targets: {
+          'a.mkv': 'https://example.com/a',
+          'b.mkv': 'https://example.com/b',
+        },
+      },
+    ]);
   });
 
-  it('addsOneEntryPerPreferredLanguage', () => {
-    const original = stream();
-    const out = addEmbeddedSubtitleTracks(
+  it('theHighestRankedStreamWinsASharedFilename', () => {
+    const { memory, calls } = spyMemory();
+    list(
+      [
+        stream({ url: 'https://example.com/first' }),
+        stream({ url: 'https://example.com/second' }),
+      ],
+      userData(),
+      memory
+    );
+    assert.deepEqual(calls[0].targets, {
+      'Show.S01E01.mkv': 'https://example.com/first',
+    });
+  });
+
+  it('rememberedStreamsCarryNoBlindEntries', () => {
+    const existing = { id: 'addon-1', url: 'https://x/1.srt', lang: 'eng' };
+    const out = list([stream(), stream({ subtitles: [existing] })]);
+    assert.equal(out[0].subtitles, undefined);
+    assert.deepEqual(out[1].subtitles, [existing]);
+  });
+
+  it('aStreamWithoutFilenameKeepsTheBlindEntries', () => {
+    const existing = { id: 'addon-1', url: 'https://x/1.srt', lang: 'eng' };
+    const original = stream({ filename: undefined, subtitles: [existing] });
+    const { memory, calls } = spyMemory();
+    const out = list(
       [original],
       userData({ preferredSubtitles: ['Spanish', 'English'] }),
-      BASE_URL
+      memory
     );
     const subs = out[0].subtitles ?? [];
-    assert.equal(subs.length, 2);
-    const [spa, eng] = subs;
-    assert.equal(spa.id, 'embedded-spa');
+    assert.deepEqual(
+      subs.map((s) => s.id),
+      ['addon-1', 'embedded-spa', 'embedded-eng']
+    );
+    const spa = subs[1];
     assert.equal(spa.lang, 'spa');
     assert.equal(spa.label, 'Spanish (embedded)');
     assert.ok(spa.url.startsWith(`${BASE_URL}/api/v1/debrid/subtitles/`));
     assert.ok(spa.url.endsWith('/spa.srt'));
-    assert.equal(eng.lang, 'eng');
-    assert.equal(eng.label, 'English (embedded)');
-
-    const encoded = spa.url.split('/').at(-2)!;
-    assert.deepEqual(decodeEmbeddedSubsPayload(encoded), {
+    assert.deepEqual(decodeEmbeddedSubsPayload(spa.url.split('/').at(-2)!), {
       target: original.url,
       iso6392: 'spa',
       name: 'Spanish',
       apiKey: 'rd-key',
     });
     // never mutated in place
-    assert.equal(original.subtitles, undefined);
-  });
-
-  it('appendsToExistingSubtitles', () => {
-    const existing = { id: 'addon-1', url: 'https://x/1.srt', lang: 'eng' };
-    const original = stream({ subtitles: [existing] });
-    const out = addEmbeddedSubtitleTracks([original], userData(), BASE_URL);
-    assert.deepEqual(
-      out[0].subtitles?.map((s) => s.id),
-      ['addon-1', 'embedded-spa']
-    );
     assert.equal(original.subtitles?.length, 1);
+    assert.deepEqual(calls, []);
   });
 
-  it('skipsIneligible', () => {
+  it('remembersWithoutPreferredLanguages', () => {
+    const { memory, calls } = spyMemory();
+    const nameless = stream({ filename: undefined });
+    const out = list(
+      [stream(), nameless],
+      userData({ preferredSubtitles: [], preferredLanguages: [] }),
+      memory
+    );
+    assert.equal(calls.length, 1);
+    assert.equal(out[1], nameless);
+  });
+
+  it('nothingEligibleRemembersNothing', () => {
     const mp4 = stream({ id: 'mp4', filename: 'Show.S01E01.mp4' });
     const uncached = stream({
       id: 'uncached',
       service: { id: constants.REALDEBRID_SERVICE, cached: false },
     });
-    const out = addEmbeddedSubtitleTracks(
-      [mp4, uncached],
-      userData(),
-      BASE_URL
-    );
+    const { memory, calls } = spyMemory();
+    const out = list([mp4, uncached], userData(), memory);
     assert.equal(out[0], mp4);
     assert.equal(out[1], uncached);
+    assert.deepEqual(calls, []);
   });
 
-  it('noRdKeyNoChange', () => {
+  it('offOrNoRdKeyReturnsTheSameArray', () => {
     const streams = [stream()];
-    for (const services of [
-      [],
-      [
-        {
-          id: constants.REALDEBRID_SERVICE,
-          enabled: false,
-          credentials: { apiKey: 'rd-key' },
-        },
-      ],
+    const before = structuredClone(streams);
+    const disabled = {
+      id: constants.REALDEBRID_SERVICE,
+      enabled: false,
+      credentials: { apiKey: 'rd-key' },
+    };
+    for (const data of [
+      userData({ embeddedSubtitles: false }),
+      userData({ services: [] }),
+      userData({ services: [disabled] }),
     ]) {
-      assert.equal(
-        addEmbeddedSubtitleTracks(streams, userData({ services }), BASE_URL),
-        streams
-      );
+      const { memory, calls } = spyMemory();
+      assert.equal(list(streams, data, memory), streams);
+      assert.equal(embeddedSubsApiKey(data), undefined);
+      assert.deepEqual(calls, []);
     }
+    assert.deepEqual(streams, before);
+    assert.equal(embeddedSubsApiKey(userData()), 'rd-key');
   });
 
-  it('noPreferredLanguageNoChange', () => {
+  it('aMemoryFailureDoesNotBreakTheListing', async () => {
     const streams = [stream()];
-    assert.equal(
-      addEmbeddedSubtitleTracks(
-        streams,
-        userData({ preferredSubtitles: [], preferredLanguages: [] }),
-        BASE_URL
-      ),
-      streams
-    );
+    const failures: PlaybackMemory['remember'][] = [
+      async () => {
+        throw new Error('down');
+      },
+      () => {
+        throw new Error('down');
+      },
+    ];
+    for (const remember of failures) {
+      const out = list(streams, userData(), {
+        remember,
+        recall: async () => undefined,
+      });
+      assert.deepEqual(out, streams);
+    }
+    // an unhandled rejection would fail the test here
+    await new Promise((resolve) => setImmediate(resolve));
   });
 
   it('firstEligiblePayloadSkipsMp4', () => {

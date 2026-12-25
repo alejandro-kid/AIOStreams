@@ -13,7 +13,8 @@ export {
 } from './service.js';
 export type { EmbeddedSubsDeps } from './service.js';
 export {
-  addEmbeddedSubtitleTracks,
+  embeddedSubsApiKey,
+  rememberEmbeddedStreams,
   prewarmEmbeddedSubtitles,
 } from './inject.js';
 export { messageSrt, LOAD_FAILED_MESSAGE } from './domain.js';

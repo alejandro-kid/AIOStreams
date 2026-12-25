@@ -9,6 +9,12 @@ import {
   encodeEmbeddedSubsPayload,
   type EmbeddedSubsPayload,
 } from './payload.js';
+import {
+  playbackKey,
+  playbackMemory,
+  type PlaybackMemory,
+  type PlaybackTargets,
+} from './playback-memory.js';
 import { defaultEmbeddedSubsDeps, prewarmEmbeddedSubtitle } from './service.js';
 
 const logger = createLogger('embedded-subs');
@@ -41,39 +47,94 @@ function toPayload(
   };
 }
 
-/** What the listing and the prewarm need; undefined when the option can't apply. */
-function listingInputs(
+/** RD key when the option is on and Real-Debrid is configured. */
+export function embeddedSubsApiKey(userData: UserData): string | undefined {
+  return userData.embeddedSubtitles ? realDebridApiKey(userData) : undefined;
+}
+
+/** What the prewarm needs; undefined when the option can't apply. */
+function prewarmInputs(
   userData: UserData
 ): { apiKey: string; languages: SubtitleLanguage[] } | undefined {
-  if (!userData.embeddedSubtitles) return undefined;
-  const apiKey = realDebridApiKey(userData);
+  const apiKey = embeddedSubsApiKey(userData);
   if (!apiKey) return undefined;
   const languages = preferredSubtitleLanguages(userData);
   return languages.length ? { apiKey, languages } : undefined;
 }
 
-/** One embedded subtitle per preferred language on each eligible stream; never mutates. */
-export function addEmbeddedSubtitleTracks(
+/** v1 entries, one per preferred language, for a stream that can't be remembered. */
+function withBlindEntries(
+  stream: ParsedStream,
+  languages: SubtitleLanguage[],
+  apiKey: string,
+  baseUrl: string
+): ParsedStream {
+  if (!languages.length) return stream;
+  const tracks: Subtitle[] = languages.map((language) => ({
+    id: `embedded-${language.iso6392}`,
+    url: buildEmbeddedSubtitleUrl(
+      baseUrl,
+      encodeEmbeddedSubsPayload(toPayload(stream, language, apiKey)),
+      language.iso6392
+    ),
+    lang: language.iso6392,
+    label: `${language.name} (embedded)`,
+  }));
+  return { ...stream, subtitles: [...(stream.subtitles ?? []), ...tracks] };
+}
+
+let sharedMemory: PlaybackMemory | undefined;
+
+async function saveTargets(
+  memory: PlaybackMemory,
+  key: string,
+  targets: PlaybackTargets
+): Promise<void> {
+  try {
+    await memory.remember(key, targets);
+  } catch (error) {
+    // Only the error's name: its message could carry a key or a signed URL.
+    logger.warn(
+      { error: error instanceof Error ? error.name : typeof error },
+      'could not remember listed streams'
+    );
+  }
+}
+
+/**
+ * Remembers every eligible stream that has a filename; an eligible stream without
+ * one keeps the v1 blind entries. Never mutates, never throws, reads no file.
+ */
+export function rememberEmbeddedStreams(
   streams: ParsedStream[],
   userData: UserData,
-  baseUrl: string
+  id: string,
+  baseUrl: string,
+  memory: PlaybackMemory = (sharedMemory ??= playbackMemory())
 ): ParsedStream[] {
-  const inputs = listingInputs(userData);
-  if (!inputs) return streams;
-  return streams.map((stream) => {
+  const apiKey = embeddedSubsApiKey(userData);
+  if (!apiKey) return streams;
+  const languages = preferredSubtitleLanguages(userData);
+  const targets = new Map<string, string>();
+  const listed = streams.map((stream) => {
     if (!isEmbeddedSubsEligible(stream)) return stream;
-    const tracks: Subtitle[] = inputs.languages.map((language) => ({
-      id: `embedded-${language.iso6392}`,
-      url: buildEmbeddedSubtitleUrl(
-        baseUrl,
-        encodeEmbeddedSubsPayload(toPayload(stream, language, inputs.apiKey)),
-        language.iso6392
-      ),
-      lang: language.iso6392,
-      label: `${language.name} (embedded)`,
-    }));
-    return { ...stream, subtitles: [...(stream.subtitles ?? []), ...tracks] };
+    if (!stream.filename) {
+      return withBlindEntries(stream, languages, apiKey, baseUrl);
+    }
+    // Streams arrive best first: the highest ranked one keeps a shared name.
+    if (!targets.has(stream.filename)) {
+      targets.set(stream.filename, stream.url!);
+    }
+    return stream;
   });
+  if (targets.size) {
+    void saveTargets(
+      memory,
+      playbackKey(apiKey, id),
+      Object.fromEntries(targets)
+    );
+  }
+  return listed;
 }
 
 /** The track a prewarm should extract: first eligible stream, most preferred language. */
@@ -81,7 +142,7 @@ export function firstEligiblePayload(
   streams: ParsedStream[],
   userData: UserData
 ): EmbeddedSubsPayload | undefined {
-  const inputs = listingInputs(userData);
+  const inputs = prewarmInputs(userData);
   if (!inputs) return undefined;
   const stream = streams.find(isEmbeddedSubsEligible);
   return stream && toPayload(stream, inputs.languages[0], inputs.apiKey);

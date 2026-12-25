@@ -28,15 +28,25 @@ export function playbackKey(apiKey: string, id: string): string {
   return `${getSimpleTextHash(apiKey).slice(0, API_KEY_HASH_CHARS)}:${id}`;
 }
 
+/**
+ * Writes through: the SQL backend otherwise buffers writes that `get` does not
+ * see, and a subtitle request can follow the listing immediately.
+ */
+function sqlStore(): TtlStore {
+  const cache = Cache.getInstance<string, string>(
+    'embedded-subs-playback',
+    MAX_ENTRIES,
+    'sql'
+  );
+  return {
+    get: (key) => cache.get(key),
+    set: (key, value, ttlSeconds) => cache.set(key, value, ttlSeconds, true),
+  };
+}
+
 export function playbackMemory(store?: TtlStore): PlaybackMemory {
   // Resolved on first use so that importing the module touches no database.
-  const resolve = (): TtlStore =>
-    store ??
-    Cache.getInstance<string, string>(
-      'embedded-subs-playback',
-      MAX_ENTRIES,
-      'sql'
-    );
+  const resolve = (): TtlStore => store ?? sqlStore();
 
   return {
     async remember(key, targets) {

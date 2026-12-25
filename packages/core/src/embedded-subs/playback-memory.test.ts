@@ -1,6 +1,6 @@
-import { describe, it } from 'node:test';
+import { describe, it, mock } from 'node:test';
 import assert from 'node:assert/strict';
-import { encryptString, getSimpleTextHash } from '../utils/index.js';
+import { Cache, encryptString, getSimpleTextHash } from '../utils/index.js';
 import {
   PLAYBACK_MEMORY_TTL_S,
   playbackKey,
@@ -44,6 +44,21 @@ describe('playbackMemory', () => {
     await playbackMemory(store).remember('k', TARGETS);
     assert.deepEqual(ttls, [2592000]);
     assert.equal(PLAYBACK_MEMORY_TTL_S, 2592000);
+  });
+
+  it('theDefaultStoreWritesThrough', async () => {
+    const set = mock.fn(async (..._args: unknown[]) => {});
+    const getInstance = mock.method(Cache, 'getInstance', () => ({ set }));
+    try {
+      await playbackMemory().remember('k', TARGETS);
+      const [key, , ttl, forceWrite] = set.mock.calls[0].arguments;
+      assert.deepEqual(
+        [key, ttl, forceWrite],
+        ['k', PLAYBACK_MEMORY_TTL_S, true]
+      );
+    } finally {
+      getInstance.mock.restore();
+    }
   });
 
   it('unknownKeyIsUndefined', async () => {

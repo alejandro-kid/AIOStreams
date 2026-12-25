@@ -26,8 +26,8 @@ import type { ServiceWrapServiceTiming } from './serviceWrapper.js';
 import type { PrecomputeSubTimings } from '../streams/precomputer.js';
 import { StreamSelector } from '../parser/streamExpression.js';
 import {
-  addEmbeddedSubtitleTracks,
   prewarmEmbeddedSubtitles,
+  rememberEmbeddedStreams,
 } from '../embedded-subs/index.js';
 import type {
   ParsedMeta,
@@ -278,7 +278,9 @@ export async function processStreams(
     sameReleaseLimit: number;
     duplicateStaggerMs: number;
     onlySameReleaseFailover: boolean;
-  }
+  },
+  /** Id of the video these streams play; differs from the context's on meta. */
+  videoId: string = context.id
 ): Promise<{
   streams: ParsedStream[];
   errors: AIOStreamsError[];
@@ -516,9 +518,10 @@ export async function processStreams(
   }
 
   if (ctx.userData.embeddedSubtitles) {
-    finalStreams = addEmbeddedSubtitleTracks(
+    finalStreams = rememberEmbeddedStreams(
       finalStreams,
       ctx.userData,
+      videoId,
       appConfig.bootstrap.baseUrl
     );
   }
@@ -1113,7 +1116,14 @@ export async function getMeta(
           meta.videos.map(async (video) => {
             if (!video.streams) return video;
             video.streams = (
-              await processStreams(ctx, video.streams, context, true)
+              await processStreams(
+                ctx,
+                video.streams,
+                context,
+                true,
+                undefined,
+                video.id
+              )
             ).streams;
             return video;
           })
