@@ -4,8 +4,7 @@ import {
   cuesFromBlocks,
   isCueIndexComplete,
   isTextSubtitle,
-  matchesLanguage,
-  preferFullTrack,
+  mainTrack,
 } from './domain.js';
 import { decodeFrame } from './frame-encoding.js';
 import {
@@ -15,6 +14,7 @@ import {
   parseInfo,
   parseTracks,
   readSegmentLayout,
+  type MkvTrack,
 } from './matroska.js';
 
 /** Port: reads `length` bytes of the media file starting at `start` (fewer at EOF). */
@@ -40,6 +40,17 @@ const MAX_BLOCK_BYTES = 256 * 1024;
 const MAX_INDEX_ELEMENT_BYTES = 8 * 1024 * 1024;
 const DEFAULT_TIMECODE_SCALE_NS = 1_000_000;
 
+/** `tracks` is empty when the file isn't Matroska or has no Tracks element. */
+export interface MkvHeader {
+  segmentStart: number;
+  cuesPosition?: number;
+  timecodeScaleNs: number;
+  durationMs?: number;
+  tracks: MkvTrack[];
+}
+
+export type TrackSelector = { iso6392: string } | { track: number };
+
 /** Body of the element at `position`: one 16-byte header read, then one body read. */
 async function readElementBody(
   reader: RangeReader,
@@ -56,58 +67,93 @@ async function readElementBody(
   return reader.read(position + body.headerLength, body.size);
 }
 
-/** Extracts the text subtitle track in `iso6392` (a full one over a forced one) as SRT; reads are sequential. */
-export async function extractEmbeddedSubtitle(
-  reader: RangeReader,
-  iso6392: string
-): Promise<ExtractOutcome> {
-  // Read failures propagate: only an unparsable head means "no such track"
+/** Body of the element at `position` if `head` holds all of it. */
+function bodyInHead(
+  head: Uint8Array,
+  position: number
+): Uint8Array | undefined {
+  try {
+    const { headerLength, size } = elementBody(head.subarray(position));
+    const start = position + headerLength;
+    return start + size <= head.length
+      ? head.subarray(start, start + size)
+      : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/** Reads what says which tracks the file holds: Info and Tracks. */
+export async function readHeader(reader: RangeReader): Promise<MkvHeader> {
+  // Read failures propagate: only an unparsable head means "no tracks"
   const head = await reader.read(0, HEAD_BYTES);
+  const none: MkvHeader = {
+    segmentStart: 0,
+    timecodeScaleNs: DEFAULT_TIMECODE_SCALE_NS,
+    tracks: [],
+  };
   let layout: ReturnType<typeof readSegmentLayout>;
   try {
     layout = readSegmentLayout(head);
   } catch {
-    return { kind: 'no-language' };
+    return none;
   }
   const { segmentStart, positions } = layout;
-  if (positions.tracks === undefined) return { kind: 'no-language' };
+  if (positions.tracks === undefined) return none;
 
+  const body = async (relative: number) =>
+    bodyInHead(head, segmentStart + relative) ??
+    (await readElementBody(reader, segmentStart + relative));
   const infoBody =
-    positions.info === undefined
-      ? undefined
-      : await readElementBody(reader, segmentStart + positions.info);
+    positions.info === undefined ? undefined : await body(positions.info);
   const info = infoBody
     ? parseInfo(infoBody)
     : { timecodeScaleNs: DEFAULT_TIMECODE_SCALE_NS };
+  const tracksBody = await body(positions.tracks);
+  return {
+    segmentStart,
+    ...(positions.cues !== undefined && { cuesPosition: positions.cues }),
+    ...info,
+    tracks: tracksBody ? parseTracks(tracksBody) : [],
+  };
+}
 
-  const tracksBody = await readElementBody(
-    reader,
-    segmentStart + positions.tracks
+/** The subtitle tracks that can be turned into SRT. */
+export function textTracks(header: MkvHeader): MkvTrack[] {
+  return header.tracks.filter(
+    (t) => t.kind === 'subtitle' && isTextSubtitle(t.codecId)
   );
-  const track = tracksBody
-    ? preferFullTrack(
-        parseTracks(tracksBody).filter(
-          (t) =>
-            t.kind === 'subtitle' &&
-            isTextSubtitle(t.codecId) &&
-            matchesLanguage(t.language, iso6392)
-        )
-      )
-    : undefined;
+}
+
+/**
+ * Extracts one text subtitle track as SRT; reads are sequential. By language
+ * it takes that language's main track. A `header` already read is not read again.
+ */
+export async function extractEmbeddedSubtitle(
+  reader: RangeReader,
+  select: TrackSelector,
+  header?: MkvHeader
+): Promise<ExtractOutcome> {
+  const mkv = header ?? (await readHeader(reader));
+  const { segmentStart, cuesPosition } = mkv;
+  const track =
+    'track' in select
+      ? textTracks(mkv).find((t) => t.number === select.track)
+      : mainTrack(textTracks(mkv), select.iso6392);
   if (!track) return { kind: 'no-language' };
 
-  const duration = info.durationMs !== undefined && {
-    durationMs: info.durationMs,
+  const duration = mkv.durationMs !== undefined && {
+    durationMs: mkv.durationMs,
   };
   if (track.encoding?.kind === 'unsupported') {
     return { kind: 'unsupported-encoding', ...duration };
   }
   const incomplete: ExtractOutcome = { kind: 'incomplete-index', ...duration };
-  if (positions.cues === undefined) return incomplete;
-  const cuesBody = await readElementBody(reader, segmentStart + positions.cues);
+  if (cuesPosition === undefined) return incomplete;
+  const cuesBody = await readElementBody(reader, segmentStart + cuesPosition);
   if (!cuesBody) return incomplete;
-  const cues = parseCues(cuesBody, track.number, info.timecodeScaleNs);
-  if (!isCueIndexComplete(cues.length, info.durationMs)) return incomplete;
+  const cues = parseCues(cuesBody, track.number, mkv.timecodeScaleNs);
+  if (!isCueIndexComplete(cues.length, mkv.durationMs)) return incomplete;
 
   const blocks: { timeMs: number; durationMs?: number; text: string }[] = [];
   for (const cue of cues) {
@@ -120,7 +166,7 @@ export async function extractEmbeddedSubtitle(
       findBlock(
         await reader.read(at, length),
         track.number,
-        info.timecodeScaleNs
+        mkv.timecodeScaleNs
       );
     let block = await find(BLOCK_WINDOW_BYTES);
     // A block longer than the window is read again whole, never served cut

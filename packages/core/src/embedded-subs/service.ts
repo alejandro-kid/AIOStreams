@@ -112,10 +112,9 @@ async function loadEmbeddedSubtitle(
   const extract = () =>
     oneExtractionPerFile(id, () =>
       deps.limit(async () => {
-        const outcome = await extractEmbeddedSubtitle(
-          deps.openReader(direct),
-          payload.iso6392
-        );
+        const outcome = await extractEmbeddedSubtitle(deps.openReader(direct), {
+          iso6392: payload.iso6392,
+        });
         switch (outcome.kind) {
           case 'no-language':
             throw new MessageOutcome(

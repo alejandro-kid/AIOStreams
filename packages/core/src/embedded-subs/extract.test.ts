@@ -3,7 +3,12 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { deflateSync } from 'node:zlib';
-import { extractEmbeddedSubtitle, type RangeReader } from './extract.js';
+import {
+  extractEmbeddedSubtitle,
+  readHeader,
+  textTracks,
+  type RangeReader,
+} from './extract.js';
 
 const file = new Uint8Array(
   readFileSync(
@@ -46,7 +51,7 @@ function withTwoHourDuration(
   length: number,
   bytes: Uint8Array
 ): Uint8Array {
-  if (length === 4096 + 8 || length === 65536) return bytes;
+  if (length === 4096 + 8) return bytes;
   for (let i = 0; i + 10 <= bytes.length; i++) {
     if (bytes[i] === 0x44 && bytes[i + 1] === 0x89 && bytes[i + 2] === 0x88) {
       new DataView(bytes.buffer, bytes.byteOffset + i + 3, 8).setFloat64(
@@ -67,21 +72,33 @@ const ascii = (s: string) => [...new TextEncoder().encode(s)];
 
 /** A Segment with one zlib-compressed Spanish track holding `frames`, one SimpleBlock each. */
 function zlibTrackFile(frames: Uint8Array[]): RangeReader {
+  return zlibTracksFile([frames]);
+}
+
+/** The same with one Spanish track per entry, numbered from 1. */
+function zlibTracksFile(framesByTrack: Uint8Array[][]): RangeReader {
   const tracks = ebml(
     [0x16, 0x54, 0xae, 0x6b],
-    ebml(
-      [0xae],
-      ebml([0xd7], [1]),
-      ebml([0x83], [0x11]),
-      ebml([0x86], ascii('S_TEXT/UTF8')),
-      ebml([0x22, 0xb5, 0x9c], ascii('spa')),
+    ...framesByTrack.map((_, i) =>
       ebml(
-        [0x6d, 0x80],
-        ebml([0x62, 0x40], ebml([0x50, 0x34], ebml([0x42, 0x54], [0])))
+        [0xae],
+        ebml([0xd7], [i + 1]),
+        ebml([0x83], [0x11]),
+        ebml([0x86], ascii('S_TEXT/UTF8')),
+        ebml([0x22, 0xb5, 0x9c], ascii('spa')),
+        ebml(
+          [0x6d, 0x80],
+          ebml([0x62, 0x40], ebml([0x50, 0x34], ebml([0x42, 0x54], [0])))
+        )
       )
     )
   );
-  const blocks = frames.map((f) => ebml([0xa3], [0x81, 0, 0, 0], f));
+  const numbered = framesByTrack.flatMap((frames, i) =>
+    frames.map((frame) => ({ track: i + 1, frame }))
+  );
+  const blocks = numbered.map(({ track, frame }) =>
+    ebml([0xa3], [0x80 | track, 0, 0, 0], frame)
+  );
   const seekHead = (tracksAt: number, cuesAt: number) =>
     ebml(
       [0x11, 0x4d, 0x9b, 0x74],
@@ -106,7 +123,7 @@ function zlibTrackFile(frames: Uint8Array[]): RangeReader {
           // The reader skips 5 bytes after cluster + relative position
           ebml(
             [0xb7],
-            ebml([0xf7], [1]),
+            ebml([0xf7], [numbered[i]!.track]),
             ebml([0xf1], [at - 5]),
             ebml([0xf0], [0])
           )
@@ -148,13 +165,15 @@ describe('extractEmbeddedSubtitle', () => {
         0x1c, 0x53, 0xbb, 0x6b, 0x01, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
       ]);
     });
-    const out = await extractEmbeddedSubtitle(reader, 'spa');
+    const out = await extractEmbeddedSubtitle(reader, { iso6392: 'spa' });
     assert.equal(out.kind, 'incomplete-index');
     assert.ok(reader.calls.every((c) => c.length <= 8 * 1024 * 1024));
   });
 
   it('extractsSpanishTrack', async () => {
-    const out = await extractEmbeddedSubtitle(memoryReader(), 'spa');
+    const out = await extractEmbeddedSubtitle(memoryReader(), {
+      iso6392: 'spa',
+    });
     assert.equal(out.kind, 'subtitles');
     if (out.kind !== 'subtitles') return;
     assert.equal(out.lines, 3);
@@ -162,7 +181,9 @@ describe('extractEmbeddedSubtitle', () => {
   });
 
   it('extractsAssTrackAsPlainText', async () => {
-    const out = await extractEmbeddedSubtitle(memoryReader(), 'eng');
+    const out = await extractEmbeddedSubtitle(memoryReader(), {
+      iso6392: 'eng',
+    });
     assert.equal(out.kind, 'subtitles');
     if (out.kind !== 'subtitles') return;
     assert.match(out.srt, /Hello\r?\nworld/);
@@ -171,18 +192,21 @@ describe('extractEmbeddedSubtitle', () => {
 
   it('oneRequestPerLine', async () => {
     const reader = memoryReader();
-    const out = await extractEmbeddedSubtitle(reader, 'spa');
+    const out = await extractEmbeddedSubtitle(reader, { iso6392: 'spa' });
     assert.equal(out.kind, 'subtitles');
     if (out.kind !== 'subtitles') return;
-    // head + (header, body) for Info, Tracks and Cues, then one read per line
-    assert.equal(reader.calls.length, 7 + out.lines);
+    // head (holding Info and Tracks) + (header, body) for Cues, then one read per line
+    assert.equal(reader.calls.length, 3 + out.lines);
     assert.equal(reader.maxInFlight, 1);
   });
 
   it('noLanguage', async () => {
-    assert.deepEqual(await extractEmbeddedSubtitle(memoryReader(), 'ger'), {
-      kind: 'no-language',
-    });
+    assert.deepEqual(
+      await extractEmbeddedSubtitle(memoryReader(), { iso6392: 'ger' }),
+      {
+        kind: 'no-language',
+      }
+    );
   });
 
   it('readFailurePropagates', async () => {
@@ -198,7 +222,7 @@ describe('extractEmbeddedSubtitle', () => {
   it('incompleteIndex', async () => {
     const out = await extractEmbeddedSubtitle(
       memoryReader(withTwoHourDuration),
-      'spa'
+      { iso6392: 'spa' }
     );
     assert.deepEqual(out, { kind: 'incomplete-index', durationMs: 7_200_000 });
   });
@@ -209,7 +233,7 @@ describe('extractEmbeddedSubtitle', () => {
       if (length !== 4096 + 8) return bytes;
       return ++windows === 2 ? new Uint8Array(length).fill(0xff) : bytes;
     });
-    const out = await extractEmbeddedSubtitle(reader, 'spa');
+    const out = await extractEmbeddedSubtitle(reader, { iso6392: 'spa' });
     assert.equal(out.kind, 'subtitles');
     if (out.kind !== 'subtitles') return;
     assert.equal(out.lines, 2);
@@ -221,7 +245,7 @@ describe('extractEmbeddedSubtitle', () => {
     const reader = memoryReader((_s, length, bytes) =>
       length === 4096 + 8 ? new Uint8Array(0) : bytes
     );
-    const out = await extractEmbeddedSubtitle(reader, 'spa');
+    const out = await extractEmbeddedSubtitle(reader, { iso6392: 'spa' });
     assert.equal(out.kind, 'subtitles');
     if (out.kind === 'subtitles') assert.equal(out.lines, 0);
   });
@@ -229,7 +253,7 @@ describe('extractEmbeddedSubtitle', () => {
   it('noTracksMeansNoLanguage', async () => {
     const out = await extractEmbeddedSubtitle(
       { read: async () => new Uint8Array(0) },
-      'spa'
+      { iso6392: 'spa' }
     );
     assert.deepEqual(out, { kind: 'no-language' });
   });
@@ -239,7 +263,7 @@ describe('extractEmbeddedSubtitle', () => {
     const reader = memoryReader((_s, length, bytes) =>
       length === 4096 + 8 ? bytes.slice(0, 16) : bytes
     );
-    const outcome = await extractEmbeddedSubtitle(reader, 'spa');
+    const outcome = await extractEmbeddedSubtitle(reader, { iso6392: 'spa' });
     assert.equal(outcome.kind, 'subtitles');
     if (outcome.kind !== 'subtitles') return;
     assert.equal(outcome.lines, 3);
@@ -251,14 +275,14 @@ describe('extractEmbeddedSubtitle', () => {
     const reader = memoryReader((_s, length, bytes) =>
       length >= 4096 + 8 && length < 60000 ? bytes.slice(0, 16) : bytes
     );
-    const outcome = await extractEmbeddedSubtitle(reader, 'spa');
+    const outcome = await extractEmbeddedSubtitle(reader, { iso6392: 'spa' });
     assert.deepEqual(outcome.kind === 'subtitles' && outcome.lines, 0);
   });
 
   it('extractsAZlibCompressedTrack', async () => {
     const outcome = await extractEmbeddedSubtitle(
       zlibTrackFile([deflated('Hola'), deflated('Adiós')]),
-      'spa'
+      { iso6392: 'spa' }
     );
     assert.equal(outcome.kind, 'subtitles');
     if (outcome.kind !== 'subtitles') return;
@@ -270,8 +294,80 @@ describe('extractEmbeddedSubtitle', () => {
   it('aFrameThatCannotBeDecodedMakesTheTrackUnavailable', async () => {
     const outcome = await extractEmbeddedSubtitle(
       zlibTrackFile([deflated('Hola'), new Uint8Array([1, 2, 3])]),
-      'spa'
+      { iso6392: 'spa' }
     );
     assert.deepEqual(outcome, { kind: 'unsupported-encoding' });
+  });
+
+  it('extractsTheTrackWithThatNumber', async () => {
+    const reader = zlibTracksFile([
+      [deflated('Principal')],
+      [deflated('Comentarios')],
+    ]);
+    const outcome = await extractEmbeddedSubtitle(reader, { track: 2 });
+    assert.equal(outcome.kind, 'subtitles');
+    if (outcome.kind !== 'subtitles') return;
+    assert.equal(outcome.lines, 1);
+    assert.match(outcome.srt, /Comentarios/);
+    assert.ok(!outcome.srt.includes('Principal'));
+  });
+
+  it('aTrackNumberThatIsNotATextSubtitleIsNoLanguage', async () => {
+    for (const track of [1, 999]) {
+      assert.deepEqual(
+        await extractEmbeddedSubtitle(memoryReader(), { track }),
+        { kind: 'no-language' }
+      );
+    }
+  });
+
+  it('aGivenHeaderIsNotReadAgain', async () => {
+    const header = await readHeader(memoryReader());
+    const reader = memoryReader();
+    const outcome = await extractEmbeddedSubtitle(
+      reader,
+      { iso6392: 'spa' },
+      header
+    );
+    assert.equal(outcome.kind, 'subtitles');
+    assert.ok(reader.calls.every((c) => c.start !== 0));
+  });
+});
+
+describe('readHeader', () => {
+  it('readHeaderListsEveryTrack', async () => {
+    const header = await readHeader(memoryReader());
+    assert.deepEqual(
+      textTracks(header).map((t) => [t.number, t.language, t.name]),
+      [
+        [2, 'spa', undefined],
+        [3, 'eng', undefined],
+      ]
+    );
+  });
+
+  it('readHeaderOfANonMatroskaFileHasNoTracks', async () => {
+    // Fixed noise, so a failure can be reproduced
+    const noise = Uint8Array.from(
+      { length: 4096 },
+      (_, i) => (i * 197 + 91) % 256
+    );
+    const header = await readHeader({
+      read: async (start, length) => noise.slice(start, start + length),
+    });
+    assert.deepEqual(header.tracks, []);
+  });
+
+  it('readHeaderReusesTheHeadWhenItHoldsInfoAndTracks', async () => {
+    const file = zlibTrackFile([deflated('Hola')]);
+    let reads = 0;
+    const header = await readHeader({
+      read: (start, length) => {
+        reads++;
+        return file.read(start, length);
+      },
+    });
+    assert.equal(header.tracks.length, 1);
+    assert.equal(reads, 1);
   });
 });

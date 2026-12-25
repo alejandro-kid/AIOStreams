@@ -78,7 +78,9 @@ function testDeps(
 }
 
 async function expectedSpanishSrt(): Promise<string> {
-  const out = await extractEmbeddedSubtitle(fixtureReader(), 'spa');
+  const out = await extractEmbeddedSubtitle(fixtureReader(), {
+    iso6392: 'spa',
+  });
   assert.equal(out.kind, 'subtitles');
   return out.kind === 'subtitles' ? out.srt : '';
 }
@@ -223,13 +225,13 @@ describe('embedded subtitles service', () => {
   });
 
   it('trackWithoutReadableLinesIsAFailure', async () => {
-    // Head, info and index reads succeed; every block window comes back empty
+    // Head and index reads succeed; every block window comes back empty
     const deps = testDeps({
       reader: () => {
         let call = 0;
         return {
           async read(start, length) {
-            return call++ < 7
+            return call++ < 3
               ? file.slice(start, Math.min(file.length, start + length))
               : new Uint8Array(0);
           },
