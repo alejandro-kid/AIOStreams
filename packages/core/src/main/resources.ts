@@ -1172,12 +1172,14 @@ export async function getSubtitles(
   const supportedAddons = getAddonsForResource(ctx, 'subtitles', type, id);
   const parsedExtras = new ExtrasParser(extras);
 
-  let errors: AIOStreamsError[] = ctx.addonInitialisationErrors.map(
-    (error) => ({
-      title: `[❌] ${getAddonName(error.addon)}`,
-      description: error.error,
-    })
-  );
+  // Shown as entries of the subtitle menu, so only when an addon could have added
+  // some: embedded subtitles bring requests here without any subtitle addon
+  let errors: AIOStreamsError[] = supportedAddons.length
+    ? ctx.addonInitialisationErrors.map((error) => ({
+        title: `[❌] ${getAddonName(error.addon)}`,
+        description: error.error,
+      }))
+    : [];
   let allSubtitles: Subtitle[] = [];
 
   // Started before the addons so its time budget runs alongside them; never rejects

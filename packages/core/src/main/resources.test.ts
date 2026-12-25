@@ -190,4 +190,50 @@ describe('getSubtitles with embedded subtitles on', () => {
     assert.deepEqual(budgets, [undefined, 3000]);
     assert.equal(LISTING_BUDGET_MS, 8000);
   });
+
+  const FAILED_ADDON = {
+    addon: {
+      instanceId: 'broken',
+      name: 'Broken',
+      manifestUrl: 'https://broken.example.com/manifest.json',
+      preset: { id: 'broken', type: 'custom', options: {} },
+    },
+    error: 'manifest timed out',
+  };
+
+  it('reportsAddonsThatFailedToStartNextToASubtitleAddon', async () => {
+    const ctx = {
+      ...context(userData()),
+      addonInitialisationErrors: [FAILED_ADDON],
+    } as unknown as AIOStreamsContext;
+    const res = await getSubtitles(
+      ctx,
+      'series',
+      ID,
+      EXTRAS,
+      undefined,
+      await listing(async () => HEADER)
+    );
+    assert.deepEqual(res.errors, [
+      { title: '[❌] Broken', description: 'manifest timed out' },
+    ]);
+  });
+
+  it('keepsAddonStartUpErrorsOutWhenNoAddonServesSubtitles', async () => {
+    const ctx = {
+      ...context(userData()),
+      supportedResources: { subs: [{ name: 'stream', types: ['series'] }] },
+      addonInitialisationErrors: [FAILED_ADDON],
+    } as unknown as AIOStreamsContext;
+    const res = await getSubtitles(
+      ctx,
+      'series',
+      ID,
+      EXTRAS,
+      undefined,
+      await listing(async () => HEADER)
+    );
+    assert.deepEqual(ids(res.data), ['embedded-fra']);
+    assert.deepEqual(res.errors, []);
+  });
 });
