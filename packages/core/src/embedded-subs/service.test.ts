@@ -7,10 +7,16 @@ import { fileURLToPath } from 'node:url';
 import pLimit from 'p-limit';
 import { DiskBackedCache } from '../utils/index.js';
 import { messageSrt, noticeSrt } from './domain.js';
-import { extractEmbeddedSubtitle, type RangeReader } from './extract.js';
-import type { EmbeddedSubsPayload } from './payload.js';
 import {
+  extractEmbeddedSubtitle,
+  type MkvHeader,
+  type RangeReader,
+} from './extract.js';
+import { EmbeddedSubsError, type EmbeddedSubsPayload } from './payload.js';
+import {
+  listEmbeddedTracks,
   prewarmEmbeddedSubtitle,
+  prewarmOpenedSubtitle,
   serveEmbeddedSubtitle,
   type EmbeddedSubsDeps,
 } from './service.js';
@@ -25,12 +31,13 @@ const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 const LOAD_FAILED = messageSrt("Couldn't load embedded subtitles");
 
 function fixtureReader(
-  beforeRead?: (call: number) => Promise<void>
+  beforeRead?: (call: number, start: number) => Promise<void>
 ): RangeReader {
   let call = 0;
   return {
     async read(start, length) {
-      await (beforeRead?.(call++) ?? new Promise((r) => setImmediate(r)));
+      await (beforeRead?.(call++, start) ??
+        new Promise((r) => setImmediate(r)));
       return file.slice(start, Math.min(file.length, start + length));
     },
   };
@@ -44,6 +51,25 @@ function payload(over: Partial<EmbeddedSubsPayload> = {}): EmbeddedSubsPayload {
     apiKey: 'key',
     ...over,
   };
+}
+
+/** A promise to hold work on, and the function that lets it go. */
+function gate(): { opened: Promise<void>; open: () => void } {
+  let open = () => {};
+  const opened = new Promise<void>((resolve) => (open = resolve));
+  return { opened, open };
+}
+
+/** Reads the header at once and holds every later read until `opened`. */
+const heldAfterHeader = (opened: Promise<void>) => () =>
+  fixtureReader((_call, start) => (start === 0 ? sleep(1) : opened));
+
+function headerStore() {
+  const headers = new Map<string, MkvHeader>();
+  return singleFlight<MkvHeader>({
+    getAsync: async (key) => headers.get(key),
+    set: (key, header) => void headers.set(key, header),
+  });
 }
 
 /** Real cache in a temp dir; every target resolves to an RD link carrying it as the download id. */
@@ -72,6 +98,9 @@ function testDeps(
       })
     ),
     limit: pLimit(2),
+    maxExtractions: 2,
+    headers: headerStore(),
+    headerLimit: pLimit(4),
     noticeAfterMs: 5_000,
     ...rest,
   };
@@ -225,13 +254,13 @@ describe('embedded subtitles service', () => {
   });
 
   it('trackWithoutReadableLinesIsAFailure', async () => {
-    // Head and index reads succeed; every block window comes back empty
+    // Header and index reads succeed; every block window comes back empty
     const deps = testDeps({
       reader: () => {
         let call = 0;
         return {
           async read(start, length) {
-            return call++ < 3
+            return start === 0 || call++ < 2
               ? file.slice(start, Math.min(file.length, start + length))
               : new Uint8Array(0);
           },
@@ -387,5 +416,226 @@ describe('embedded subtitles service', () => {
       await serveEmbeddedSubtitle(payload({ target: 'WARM3' }), deps),
       await expectedSpanishSrt()
     );
+  });
+
+  it('servesTheTrackNamedInThePayload', async () => {
+    const deps = testDeps();
+    // Track 3 is the English one; the language alone would pick Spanish
+    const named = await serveEmbeddedSubtitle(payload({ track: 3 }), deps);
+    assert.match(named, /Hello/);
+    const byLanguage = await serveEmbeddedSubtitle(payload(), deps);
+    assert.equal(byLanguage, await expectedSpanishSrt());
+    assert.equal(
+      await serveEmbeddedSubtitle(payload({ track: 3 }), deps),
+      named
+    );
+    assert.equal(deps.opened.length, 2);
+  });
+
+  it('aNamedTrackThatIsNotThereGivesTheNoLanguageMessage', async () => {
+    assert.equal(
+      await serveEmbeddedSubtitle(payload({ track: 99 }), testDeps()),
+      messageSrt('No embedded subtitles in Spanish')
+    );
+  });
+
+  it('openedPrewarmStartsWithOneSlotFree', async () => {
+    const { opened, open } = gate();
+    const deps = testDeps();
+    const other = deps.limit(() => opened);
+    prewarmOpenedSubtitle(payload({ target: 'OPENED1' }), deps);
+    await sleep(50);
+    assert.equal(deps.opened.length, 1);
+    // Already extracted: served without opening the file again
+    assert.equal(
+      await serveEmbeddedSubtitle(payload({ target: 'OPENED1' }), deps),
+      await expectedSpanishSrt()
+    );
+    assert.equal(deps.opened.length, 1);
+    open();
+    await other;
+  });
+
+  it('openedPrewarmNeverQueues', async () => {
+    const { opened, open } = gate();
+    const deps = testDeps();
+    const others = [deps.limit(() => opened), deps.limit(() => opened)];
+    prewarmOpenedSubtitle(payload({ target: 'OPENED2' }), deps);
+    await sleep(20);
+    assert.equal(deps.limit.pendingCount, 0);
+    open();
+    await Promise.all(others);
+    await sleep(20);
+    assert.equal(deps.opened.length, 0);
+  });
+
+  it('openedPrewarmSkipsWhenTheSlotsFillWhileItsTargetResolves', async () => {
+    const resolving = gate();
+    const extracting = gate();
+    const deps = testDeps({
+      resolveTarget: async (url) => {
+        await resolving.opened;
+        return `https://x1.download.real-debrid.com/d/${url}/f.mkv`;
+      },
+    });
+    prewarmOpenedSubtitle(payload({ target: 'OPENED3' }), deps);
+    const others = [1, 2].map(() => deps.limit(() => extracting.opened));
+    resolving.open();
+    await sleep(20);
+    assert.equal(deps.limit.pendingCount, 0);
+    extracting.open();
+    await Promise.all(others);
+    await sleep(20);
+    assert.equal(deps.opened.length, 0);
+  });
+
+  it('openedPrewarmSkipsAFileAlreadyBeingExtracted', async () => {
+    const { opened, open } = gate();
+    const deps = testDeps({ reader: heldAfterHeader(opened) });
+    const running = serveEmbeddedSubtitle(payload({ target: 'OPENED4' }), deps);
+    await sleep(20);
+    prewarmOpenedSubtitle(
+      payload({ target: 'OPENED4', iso6392: 'eng', name: 'English' }),
+      deps
+    );
+    await sleep(20);
+    open();
+    await running;
+    await sleep(20);
+    assert.equal(deps.opened.length, 1);
+  });
+});
+
+describe('listEmbeddedTracks', () => {
+  it('listsTheTextTracksOfTheFile', async () => {
+    const tracks = await listEmbeddedTracks('LIST1', testDeps());
+    assert.deepEqual(
+      tracks.map((t) => [t.number, t.language]),
+      [
+        [2, 'spa'],
+        [3, 'eng'],
+      ]
+    );
+  });
+
+  it('twoListingsInARowReadTheHeaderOnce', async () => {
+    const starts: number[] = [];
+    const deps = testDeps({
+      reader: () =>
+        fixtureReader(async (_call, start) => void starts.push(start)),
+    });
+    const [a, b] = await Promise.all([
+      listEmbeddedTracks('LIST2', deps),
+      listEmbeddedTracks('LIST2', deps),
+    ]);
+    assert.deepEqual(a, b);
+    assert.deepEqual(await listEmbeddedTracks('LIST2', deps), a);
+    assert.equal(starts.filter((start) => start === 0).length, 1);
+  });
+
+  it('extractionReusesTheHeaderAListingAlreadyRead', async () => {
+    const starts: number[] = [];
+    const deps = testDeps({
+      reader: () =>
+        fixtureReader(async (_call, start) => void starts.push(start)),
+    });
+    await listEmbeddedTracks('LIST3', deps);
+    assert.equal(
+      await serveEmbeddedSubtitle(payload({ target: 'LIST3' }), deps),
+      await expectedSpanishSrt()
+    );
+    assert.equal(starts.filter((start) => start === 0).length, 1);
+  });
+
+  it('listingDoesNotWaitForAnExtractionOfTheSameFile', async () => {
+    const { opened, open } = gate();
+    const deps = testDeps({ reader: heldAfterHeader(opened) });
+    let extracted = false;
+    const running = serveEmbeddedSubtitle(
+      payload({ target: 'LIST4' }),
+      deps
+    ).then(() => (extracted = true));
+    await sleep(20);
+    assert.equal(deps.limit.activeCount, 1);
+    assert.equal((await listEmbeddedTracks('LIST4', deps)).length, 2);
+    assert.equal(extracted, false);
+    open();
+    await running;
+  });
+
+  it('listingDoesNotTakeAnExtractionSlot', async () => {
+    const { opened, open } = gate();
+    const deps = testDeps();
+    const others = [deps.limit(() => opened), deps.limit(() => opened)];
+    assert.equal((await listEmbeddedTracks('LIST5', deps)).length, 2);
+    assert.equal(deps.limit.activeCount, 2);
+    open();
+    await Promise.all(others);
+  });
+
+  it('headerReadsHaveTheirOwnLimit', async () => {
+    let active = 0;
+    let maxActive = 0;
+    const deps = testDeps({
+      headerLimit: pLimit(2),
+      reader: () =>
+        fixtureReader(async () => {
+          maxActive = Math.max(maxActive, ++active);
+          await sleep(5);
+          active--;
+        }),
+    });
+    await Promise.all(
+      ['LIMIT1', 'LIMIT2', 'LIMIT3', 'LIMIT4'].map((target) =>
+        listEmbeddedTracks(target, deps)
+      )
+    );
+    assert.equal(maxActive, 2);
+  });
+
+  it('noPrewarmStartsWhileAListingIsUnderWay', async () => {
+    const { opened, open } = gate();
+    const deps = testDeps({ reader: () => fixtureReader(() => opened) });
+    const listing = listEmbeddedTracks('LIST6', deps);
+    prewarmEmbeddedSubtitle(payload({ target: 'WARM4' }), deps);
+    await sleep(20);
+    assert.deepEqual(deps.opened, [
+      'https://x1.download.real-debrid.com/d/LIST6/f.mkv',
+    ]);
+    open();
+    await listing;
+  });
+
+  it('aFailedListingStillReleasesPrewarms', async () => {
+    let fail = true;
+    const deps = testDeps({
+      reader: () =>
+        fail
+          ? { read: async () => Promise.reject(new Error('network down')) }
+          : fixtureReader(),
+    });
+    await assert.rejects(
+      listEmbeddedTracks('LIST7', deps),
+      (e) => e instanceof EmbeddedSubsError && e.code === 'SOURCE_UNAVAILABLE'
+    );
+    fail = false;
+    prewarmEmbeddedSubtitle(payload({ target: 'WARM5' }), deps);
+    await sleep(50);
+    assert.equal(deps.opened.length, 2);
+  });
+
+  it('aTargetThatIsNotOnRealDebridIsRejected', async () => {
+    const cases = [
+      ['https://example.com/file.mkv', 'NOT_REAL_DEBRID'],
+      [undefined, 'SOURCE_UNAVAILABLE'],
+    ] as const;
+    for (const [direct, code] of cases) {
+      const deps = testDeps({ resolveTarget: async () => direct });
+      await assert.rejects(
+        listEmbeddedTracks('LIST8', deps),
+        (e) => e instanceof EmbeddedSubsError && e.code === code
+      );
+      assert.equal(deps.opened.length, 0);
+    }
   });
 });

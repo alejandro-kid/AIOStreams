@@ -7,6 +7,8 @@ export type { EmbeddedSubsErrorCode, EmbeddedSubsPayload } from './payload.js';
 export {
   serveEmbeddedSubtitle,
   prewarmEmbeddedSubtitle,
+  prewarmOpenedSubtitle,
+  listEmbeddedTracks,
   defaultEmbeddedSubsDeps,
 } from './service.js';
 export type { EmbeddedSubsDeps } from './service.js';

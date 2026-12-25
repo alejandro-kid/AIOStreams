@@ -5,6 +5,7 @@ import {
   resolvePlaybackTarget,
 } from '../main/failover.js';
 import {
+  Cache,
   createLogger,
   DiskBackedCache,
   getCacheFolder,
@@ -19,8 +20,15 @@ import {
   NOTICE_AFTER_MS,
   noticeSrt,
 } from './domain.js';
-import { extractEmbeddedSubtitle, type RangeReader } from './extract.js';
+import {
+  extractEmbeddedSubtitle,
+  readHeader,
+  textTracks,
+  type MkvHeader,
+  type RangeReader,
+} from './extract.js';
 import { createHttpRangeReader } from './http-range.js';
+import type { MkvTrack } from './matroska.js';
 import {
   EmbeddedSubsError,
   parseRdDownloadId,
@@ -30,6 +38,10 @@ import {
 const logger = createLogger('embedded-subs');
 
 const MAX_CONCURRENT_EXTRACTIONS = 2;
+// Header reads are a few KB each; the cap only protects Real-Debrid from bursts
+const MAX_CONCURRENT_HEADER_READS = 4;
+const MAX_CACHED_HEADERS = 500;
+const HEADER_TTL_SECONDS = 6 * 60 * 60;
 const CACHE_MEM_BYTES = 8 * 1024 * 1024;
 const CACHE_DISK_BYTES = 256 * 1024 * 1024;
 const API_KEY_HASH_CHARS = 16;
@@ -39,22 +51,33 @@ export interface EmbeddedSubsDeps {
   openReader(url: string): RangeReader;
   cache: SingleFlightCache<string>;
   limit: LimitFunction;
+  /** Size of `limit`. */
+  maxExtractions: number;
+  /** File headers by RD download id, shared by listings and extractions. */
+  headers: SingleFlightCache<MkvHeader>;
+  /** Separate from `limit`, so a listing never waits for an extraction. */
+  headerLimit: LimitFunction;
   noticeAfterMs: number;
 }
 
 /** A prewarm that would have waited for the limiter; nothing ran, nothing is cached. */
 class PrewarmSkipped extends Error {}
 
-// On-demand requests from arrival to result, target resolution included
+// On-demand requests and track listings from arrival to result, target resolution included
 let requestsInFlight = 0;
 
 /**
- * Prewarms are best effort: they start only on an idle limiter and with no
+ * Listing-time prewarms are best effort: they start only on an idle limiter and with no
  * request under way, so they never queue, never pile up, and never get ahead
  * of the subtitle the user picks.
  */
 function isIdle(limit: LimitFunction): boolean {
   return limit.activeCount + limit.pendingCount + requestsInFlight === 0;
+}
+
+/** The prewarm of the file being watched may take the last slot, but never queues. */
+function hasFreeSlot({ limit, maxExtractions }: EmbeddedSubsDeps): boolean {
+  return limit.activeCount < maxExtractions && limit.pendingCount === 0;
 }
 
 /** An expected outcome served as a message; thrown only so the cache doesn't keep it. */
@@ -97,24 +120,77 @@ export function resolveDirectUrl(
   };
 }
 
+/** The direct link behind `target` and its RD download id. */
+async function resolveFile(
+  target: string,
+  deps: EmbeddedSubsDeps
+): Promise<{ direct: string; id: string }> {
+  const direct = await deps.resolveTarget(target);
+  if (!direct) throw new EmbeddedSubsError('SOURCE_UNAVAILABLE');
+  const id = parseRdDownloadId(direct);
+  if (!id) throw new EmbeddedSubsError('NOT_REAL_DEBRID');
+  return { direct, id };
+}
+
+/** The file's header, from the cache or one shared read. */
+function fileHeader(
+  id: string,
+  reader: RangeReader,
+  deps: EmbeddedSubsDeps
+): Promise<MkvHeader> {
+  return deps.headers.fetch(id, () =>
+    deps.headerLimit(() =>
+      readHeader(reader).catch(() => {
+        // The cause is dropped: request errors may quote the signed URL
+        throw new EmbeddedSubsError(
+          'SOURCE_UNAVAILABLE',
+          'the file header could not be read'
+        );
+      })
+    )
+  );
+}
+
+/**
+ * Text tracks of the file behind `target`; rejects with EmbeddedSubsError when
+ * it can't be reached. Never waits for an extraction. A caller may stop
+ * waiting: the read goes on and its header stays cached.
+ */
+export async function listEmbeddedTracks(
+  target: string,
+  deps: EmbeddedSubsDeps
+): Promise<MkvTrack[]> {
+  requestsInFlight++;
+  try {
+    const { direct, id } = await resolveFile(target, deps);
+    return textTracks(await fileHeader(id, deps.openReader(direct), deps));
+  } finally {
+    requestsInFlight--;
+  }
+}
+
 /** The SRT for `payload`, from the cache or one shared extraction. */
 async function loadEmbeddedSubtitle(
   payload: EmbeddedSubsPayload,
   deps: EmbeddedSubsDeps,
-  mode: 'request' | 'prewarm' = 'request'
+  mode: 'request' | 'prewarm' | 'opened' = 'request'
 ): Promise<string> {
-  const direct = await deps.resolveTarget(payload.target);
-  if (!direct) throw new EmbeddedSubsError('SOURCE_UNAVAILABLE');
-  const id = parseRdDownloadId(direct);
-  if (!id) throw new EmbeddedSubsError('NOT_REAL_DEBRID');
+  const { direct, id } = await resolveFile(payload.target, deps);
+  const { iso6392, track } = payload;
 
-  const key = `${getSimpleTextHash(payload.apiKey).slice(0, API_KEY_HASH_CHARS)}:${id}:${payload.iso6392}`;
+  const key = `${getSimpleTextHash(payload.apiKey).slice(0, API_KEY_HASH_CHARS)}:${id}:${track === undefined ? iso6392 : `t${track}`}`;
   const extract = () =>
     oneExtractionPerFile(id, () =>
       deps.limit(async () => {
-        const outcome = await extractEmbeddedSubtitle(deps.openReader(direct), {
-          iso6392: payload.iso6392,
-        });
+        const reader = deps.openReader(direct);
+        // Read while holding the slot, so the limiter and the file queue show
+        // this extraction from its start to the prewarm checks
+        const header = await fileHeader(id, reader, deps);
+        const outcome = await extractEmbeddedSubtitle(
+          reader,
+          track === undefined ? { iso6392 } : { track },
+          header
+        );
         switch (outcome.kind) {
           case 'no-language':
             throw new MessageOutcome(
@@ -138,12 +214,14 @@ async function loadEmbeddedSubtitle(
       })
     );
 
-  if (mode === 'prewarm') {
+  if (mode !== 'request') {
     // Checked again here: the limiter may have filled up while the target resolved.
     // A file with an extraction queued is skipped too, so a prewarm never sits
     // between a request and the next one for that file.
     return deps.cache.fetch(key, async () => {
-      if (!isIdle(deps.limit) || fileQueues.has(id)) throw new PrewarmSkipped();
+      const canStart =
+        mode === 'opened' ? hasFreeSlot(deps) : isIdle(deps.limit);
+      if (!canStart || fileQueues.has(id)) throw new PrewarmSkipped();
       return extract();
     });
   }
@@ -212,15 +290,44 @@ export function prewarmEmbeddedSubtitle(
   payload: EmbeddedSubsPayload,
   deps: EmbeddedSubsDeps
 ): void {
-  if (!isIdle(deps.limit)) return;
-  loadEmbeddedSubtitle(payload, deps, 'prewarm').catch((e: unknown) => {
+  if (isIdle(deps.limit)) startPrewarm(payload, deps, 'prewarm');
+}
+
+/** Prewarm for the file being watched: starts when an extraction slot is free, never queues. */
+export function prewarmOpenedSubtitle(
+  payload: EmbeddedSubsPayload,
+  deps: EmbeddedSubsDeps
+): void {
+  if (hasFreeSlot(deps)) startPrewarm(payload, deps, 'opened');
+}
+
+function startPrewarm(
+  payload: EmbeddedSubsPayload,
+  deps: EmbeddedSubsDeps,
+  mode: 'prewarm' | 'opened'
+): void {
+  loadEmbeddedSubtitle(payload, deps, mode).catch((e: unknown) => {
     if (e instanceof PrewarmSkipped || e instanceof MessageOutcome) return;
     logFailure(payload, e);
   });
 }
 
+function headerCache(): SingleFlightCache<MkvHeader> {
+  const store = Cache.getInstance<string, MkvHeader>(
+    'embedded-subs-headers',
+    MAX_CACHED_HEADERS,
+    'memory'
+  );
+  return singleFlight({
+    getAsync: (id) => store.get(id),
+    set: (id, header) => void store.set(id, header, HEADER_TTL_SECONDS),
+  });
+}
+
 let cache: SingleFlightCache<string> | undefined;
+let headers: SingleFlightCache<MkvHeader> | undefined;
 const limit = pLimit(MAX_CONCURRENT_EXTRACTIONS);
+const headerLimit = pLimit(MAX_CONCURRENT_HEADER_READS);
 
 export function defaultEmbeddedSubsDeps(clientIp?: string): EmbeddedSubsDeps {
   // Built on first use: the cache directory comes from app config
@@ -235,11 +342,15 @@ export function defaultEmbeddedSubsDeps(clientIp?: string): EmbeddedSubsDeps {
       sizeOf: (v) => Buffer.byteLength(v, 'utf8'),
     })
   );
+  headers ??= headerCache();
   return {
     resolveTarget: resolveDirectUrl(clientIp),
     openReader: (url) => createHttpRangeReader(url, { clientIp }),
     cache,
     limit,
+    maxExtractions: MAX_CONCURRENT_EXTRACTIONS,
+    headers,
+    headerLimit,
     noticeAfterMs: NOTICE_AFTER_MS,
   };
 }
