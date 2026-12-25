@@ -26,6 +26,7 @@ import type { ServiceWrapServiceTiming } from './serviceWrapper.js';
 import type { PrecomputeSubTimings } from '../streams/precomputer.js';
 import { StreamSelector } from '../parser/streamExpression.js';
 import {
+  embeddedSubsApiKey,
   listOpenedStreamSubtitles,
   prewarmEmbeddedSubtitles,
   rememberEmbeddedStreams,
@@ -1172,14 +1173,16 @@ export async function getSubtitles(
   const supportedAddons = getAddonsForResource(ctx, 'subtitles', type, id);
   const parsedExtras = new ExtrasParser(extras);
 
-  // Shown as entries of the subtitle menu, so only when an addon could have added
-  // some: embedded subtitles bring requests here without any subtitle addon
-  let errors: AIOStreamsError[] = supportedAddons.length
-    ? ctx.addonInitialisationErrors.map((error) => ({
+  // Shown as entries of the subtitle menu. Embedded subtitles bring requests here
+  // without any subtitle addon, and then an unrelated addon's error stays out
+  const onlyEmbedded =
+    !supportedAddons.length && embeddedSubsApiKey(ctx.userData) !== undefined;
+  let errors: AIOStreamsError[] = onlyEmbedded
+    ? []
+    : ctx.addonInitialisationErrors.map((error) => ({
         title: `[❌] ${getAddonName(error.addon)}`,
         description: error.error,
-      }))
-    : [];
+      }));
   let allSubtitles: Subtitle[] = [];
 
   // Started before the addons so its time budget runs alongside them; never rejects

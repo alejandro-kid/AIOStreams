@@ -236,4 +236,26 @@ describe('getSubtitles with embedded subtitles on', () => {
     assert.deepEqual(ids(res.data), ['embedded-fra']);
     assert.deepEqual(res.errors, []);
   });
+
+  it('reportsAddonStartUpErrorsWhenEmbeddedSubtitlesDoNotApply', async () => {
+    for (const over of [{ embeddedSubtitles: false }, { services: [] }]) {
+      const ctx = {
+        ...context({ ...userData(), ...over }),
+        supportedResources: {},
+        addonInitialisationErrors: [FAILED_ADDON],
+      } as unknown as AIOStreamsContext;
+      const res = await getSubtitles(
+        ctx,
+        'series',
+        ID,
+        EXTRAS,
+        undefined,
+        await listing(async () => HEADER)
+      );
+      assert.deepEqual(res.data, []);
+      assert.deepEqual(res.errors, [
+        { title: '[❌] Broken', description: 'manifest timed out' },
+      ]);
+    }
+  });
 });
