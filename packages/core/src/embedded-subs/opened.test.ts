@@ -281,6 +281,23 @@ describe('embedded subtitles of the opened stream', () => {
     );
   });
 
+  it('aFailureBeforeTheListingStartsGivesNoEntries', async () => {
+    const broken = userData();
+    Object.defineProperty(broken, 'services', {
+      get: () => {
+        throw new Error('broken config');
+      },
+    });
+    assert.deepEqual(
+      await embeddedSubtitlesOfOpenedStream(
+        request({ userData: broken }),
+        depsWithTracks(text(3, 'spa')),
+        await rememberedMemory()
+      ),
+      []
+    );
+  });
+
   it('aFailureAfterTheBudgetIsHandled', async () => {
     const unhandled: unknown[] = [];
     const onUnhandled = (e: unknown) => unhandled.push(e);

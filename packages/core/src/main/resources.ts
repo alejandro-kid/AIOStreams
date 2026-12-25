@@ -1161,7 +1161,8 @@ export async function getSubtitles(
   ctx: AIOStreamsContext,
   type: string,
   id: string,
-  extras?: string
+  extras?: string,
+  embeddedSubtitlesOf = embeddedSubtitlesOfOpenedStream
 ): Promise<AIOStreamsResponse<Subtitle[]>> {
   logger.debug({ type, id, extras }, 'handling subtitle request');
 
@@ -1177,7 +1178,7 @@ export async function getSubtitles(
   let allSubtitles: Subtitle[] = [];
 
   // Started before the addons so its time budget runs alongside them; never rejects
-  const embeddedSubtitles = embeddedSubtitlesOfOpenedStream({
+  const embeddedSubtitles = embeddedSubtitlesOf({
     userData: ctx.userData,
     id,
     filename: parsedExtras.filename,

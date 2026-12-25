@@ -147,21 +147,29 @@ export async function embeddedSubtitlesOfOpenedStream(
   memory?: PlaybackMemory,
   budgetMs: number = LISTING_BUDGET_MS
 ): Promise<Subtitle[]> {
-  const apiKey = embeddedSubsApiKey(request.userData);
-  if (!apiKey || !request.filename) return [];
-  const startedAt = Date.now();
-  // Caught here, not after the race: it may fail once the budget has answered
-  const listing = listOpenedFile(
-    request,
-    request.filename,
-    apiKey,
-    deps,
-    memory
-  ).catch((e: unknown): Listing => ({ entries: [], reason: failureReason(e) }));
-  const { entries, reason } = await withinBudget(listing, budgetMs);
-  logger.debug(
-    { entries: entries.length, reason, durationMs: Date.now() - startedAt },
-    'listed embedded subtitles of the opened stream'
-  );
-  return entries;
+  // Around everything, as the caller answers with other addons' subtitles too
+  try {
+    const apiKey = embeddedSubsApiKey(request.userData);
+    if (!apiKey || !request.filename) return [];
+    const startedAt = Date.now();
+    // Caught here, not after the race: it may fail once the budget has answered
+    const listing = listOpenedFile(
+      request,
+      request.filename,
+      apiKey,
+      deps,
+      memory
+    ).catch((e: unknown): Listing => ({
+      entries: [],
+      reason: failureReason(e),
+    }));
+    const { entries, reason } = await withinBudget(listing, budgetMs);
+    logger.debug(
+      { entries: entries.length, reason, durationMs: Date.now() - startedAt },
+      'listed embedded subtitles of the opened stream'
+    );
+    return entries;
+  } catch {
+    return [];
+  }
 }

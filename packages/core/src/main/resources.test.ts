@@ -1,0 +1,163 @@
+import { afterEach, beforeEach, describe, it, mock } from 'node:test';
+import assert from 'node:assert/strict';
+import pLimit from 'p-limit';
+import type { Subtitle, UserData } from '../db/schemas.js';
+import type { MkvHeader } from '../embedded-subs/extract.js';
+import { embeddedSubtitlesOfOpenedStream } from '../embedded-subs/opened.js';
+import {
+  playbackKey,
+  playbackMemory,
+  type PlaybackMemory,
+} from '../embedded-subs/playback-memory.js';
+import type { EmbeddedSubsDeps } from '../embedded-subs/service.js';
+import { constants } from '../utils/index.js';
+import { getSubtitles } from './resources.js';
+import type { AIOStreamsContext } from './types.js';
+import { Wrapper } from './wrapper.js';
+
+const API_KEY = 'rd-key';
+const ID = 'tt1:1:2';
+const FILENAME = 'Show S01E02.mkv';
+const EXTRAS = `filename=${encodeURIComponent(FILENAME)}&videoSize=1`;
+const ADDON_SUBTITLE: Subtitle = {
+  id: 'addon-1',
+  lang: 'eng',
+  url: 'https://subs.example.com/1.srt',
+};
+const HEADER: MkvHeader = {
+  segmentStart: 0,
+  timecodeScaleNs: 1_000_000,
+  tracks: [
+    {
+      number: 3,
+      kind: 'subtitle',
+      codecId: 'S_TEXT/UTF8',
+      language: 'fre',
+      forced: false,
+    },
+  ],
+};
+
+function userData(): UserData {
+  return {
+    embeddedSubtitles: true,
+    services: [
+      {
+        id: constants.REALDEBRID_SERVICE,
+        enabled: true,
+        credentials: { apiKey: API_KEY },
+      },
+    ],
+  } as unknown as UserData;
+}
+
+/** One addon that offers subtitles; `Wrapper.getSubtitles` is stubbed. */
+function context(user: UserData): AIOStreamsContext {
+  return {
+    userData: user,
+    addonInitialisationErrors: [],
+    addons: [
+      {
+        instanceId: 'subs',
+        name: 'Subs',
+        manifestUrl: 'https://subs.example.com/manifest.json',
+        preset: { id: 'subs', type: 'custom', options: {} },
+      },
+    ],
+    supportedResources: { subs: [{ name: 'subtitles', types: ['series'] }] },
+  } as unknown as AIOStreamsContext;
+}
+
+async function rememberedMemory(): Promise<PlaybackMemory> {
+  const store = new Map<string, string>();
+  const memory = playbackMemory({
+    get: async (key) => store.get(key),
+    set: async (key, value) => void store.set(key, value),
+  });
+  await memory.remember(playbackKey(API_KEY, ID), {
+    [FILENAME]: 'https://aio.example.com/playback/abc',
+  });
+  return memory;
+}
+
+/** The real listing over a file whose header is read by `readHeader`. */
+async function listing(readHeader: () => Promise<MkvHeader>, budgetMs = 1000) {
+  const deps: EmbeddedSubsDeps = {
+    resolveTarget: async () =>
+      'https://x1.download.real-debrid.com/d/FILE/f.mkv',
+    openReader: () => ({ read: async () => new Uint8Array() }),
+    cache: { fetch: async () => '' },
+    limit: pLimit(2),
+    maxExtractions: 2,
+    headers: { fetch: readHeader },
+    headerLimit: pLimit(4),
+    noticeAfterMs: 5_000,
+  };
+  const memory = await rememberedMemory();
+  return (request: Parameters<typeof embeddedSubtitlesOfOpenedStream>[0]) =>
+    embeddedSubtitlesOfOpenedStream(request, deps, memory, budgetMs);
+}
+
+const ids = (subtitles: Subtitle[]) => subtitles.map((s) => s.id);
+
+describe('getSubtitles with embedded subtitles on', () => {
+  beforeEach(() => {
+    mock.method(Wrapper.prototype, 'getSubtitles', async () => [
+      ADDON_SUBTITLE,
+    ]);
+  });
+  afterEach(() => mock.restoreAll());
+
+  it('addsTheEmbeddedEntriesToThoseOfTheAddons', async () => {
+    const res = await getSubtitles(
+      context(userData()),
+      'series',
+      ID,
+      EXTRAS,
+      await listing(async () => HEADER)
+    );
+    assert.deepEqual(ids(res.data), ['addon-1', 'embedded-fra']);
+    assert.deepEqual(res.errors, []);
+  });
+
+  it('keepsTheAddonsWhenTheHeaderFails', async () => {
+    const res = await getSubtitles(
+      context(userData()),
+      'series',
+      ID,
+      EXTRAS,
+      await listing(async () => {
+        throw new Error('network down');
+      })
+    );
+    assert.deepEqual(ids(res.data), ['addon-1']);
+  });
+
+  it('keepsTheAddonsWhenTheListingThrowsBeforeItStarts', async () => {
+    const broken = userData();
+    Object.defineProperty(broken, 'services', {
+      get: () => {
+        throw new Error('broken config');
+      },
+    });
+    const res = await getSubtitles(
+      context(broken),
+      'series',
+      ID,
+      EXTRAS,
+      await listing(async () => HEADER)
+    );
+    assert.deepEqual(ids(res.data), ['addon-1']);
+  });
+
+  it('keepsTheAddonsWhenTheBudgetRunsOut', async () => {
+    const res = await getSubtitles(
+      context(userData()),
+      'series',
+      ID,
+      EXTRAS,
+      await listing(() => new Promise(() => {}), 10)
+    );
+    assert.deepEqual(ids(res.data), ['addon-1']);
+  });
+});
