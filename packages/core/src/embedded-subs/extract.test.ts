@@ -99,9 +99,19 @@ function zlibTracksFile(framesByTrack: Uint8Array[][]): RangeReader {
   const blocks = numbered.map(({ track, frame }) =>
     ebml([0xa3], [0x80 | track, 0, 0, 0], frame)
   );
-  const seekHead = (tracksAt: number, cuesAt: number) =>
+  // Duration: a float32 of 1000 ticks, 1 s at the default scale
+  const info = ebml(
+    [0x15, 0x49, 0xa9, 0x66],
+    ebml([0x44, 0x89], [0x44, 0x7a, 0, 0])
+  );
+  const seekHead = (infoAt: number, tracksAt: number, cuesAt: number) =>
     ebml(
       [0x11, 0x4d, 0x9b, 0x74],
+      ebml(
+        [0x4d, 0xbb],
+        ebml([0x53, 0xab], [0x15, 0x49, 0xa9, 0x66]),
+        ebml([0x53, 0xac], [infoAt])
+      ),
       ebml(
         [0x4d, 0xbb],
         ebml([0x53, 0xab], [0x16, 0x54, 0xae, 0x6b]),
@@ -130,7 +140,8 @@ function zlibTracksFile(framesByTrack: Uint8Array[][]): RangeReader {
         )
       )
     );
-  const tracksAt = seekHead(0, 0).length;
+  const infoAt = seekHead(0, 0, 0).length;
+  const tracksAt = infoAt + info.length;
   const cuesAt = tracksAt + tracks.length;
   let at = cuesAt + cues(blocks.map(() => 0)).length;
   const offsets = blocks.map((b) => {
@@ -141,7 +152,8 @@ function zlibTracksFile(framesByTrack: Uint8Array[][]): RangeReader {
   const bytes = new Uint8Array([
     // Segment with an 8-byte size
     ...[0x18, 0x53, 0x80, 0x67, 0x01, 0, 0, 0, 0, 0, 0x10, 0],
-    ...seekHead(tracksAt, cuesAt),
+    ...seekHead(infoAt, tracksAt, cuesAt),
+    ...info,
     ...tracks,
     ...cues(offsets),
     ...blocks.flat(),
@@ -150,6 +162,70 @@ function zlibTracksFile(framesByTrack: Uint8Array[][]): RangeReader {
     read: async (start, length) => bytes.slice(start, start + length),
   };
 }
+/**
+ * A Segment whose Info follows the SeekHead and whose Tracks comes after a Void
+ * of `voidBytes`, to push it up to or past the end of the first read.
+ */
+function distantTracksFile(voidBytes: number): Probe {
+  const uint24 = (n: number) => [n >> 16, (n >> 8) & 0xff, n & 0xff];
+  const info = ebml(
+    [0x15, 0x49, 0xa9, 0x66],
+    ebml([0x44, 0x89], [0x44, 0x7a, 0, 0])
+  );
+  const tracks = ebml(
+    [0x16, 0x54, 0xae, 0x6b],
+    ebml(
+      [0xae],
+      ebml([0xd7], [1]),
+      ebml([0x83], [0x11]),
+      ebml([0x86], ascii('S_TEXT/UTF8')),
+      ebml([0x22, 0xb5, 0x9c], ascii('spa'))
+    )
+  );
+  // Void with a 4-byte size
+  const voidElement = [
+    0xec,
+    0x10,
+    ...uint24(voidBytes),
+    ...new Array<number>(voidBytes).fill(0),
+  ];
+  const seekHead = (infoAt: number, tracksAt: number) =>
+    ebml(
+      [0x11, 0x4d, 0x9b, 0x74],
+      ebml(
+        [0x4d, 0xbb],
+        ebml([0x53, 0xab], [0x15, 0x49, 0xa9, 0x66]),
+        ebml([0x53, 0xac], uint24(infoAt))
+      ),
+      ebml(
+        [0x4d, 0xbb],
+        ebml([0x53, 0xab], [0x16, 0x54, 0xae, 0x6b]),
+        ebml([0x53, 0xac], uint24(tracksAt))
+      )
+    );
+  const infoAt = seekHead(0, 0).length;
+  const tracksAt = infoAt + info.length + voidElement.length;
+  const bytes = Uint8Array.from(
+    [
+      // Segment with an 8-byte size
+      [0x18, 0x53, 0x80, 0x67, 0x01, 0, 0, 0, 0, 0x10, 0, 0],
+      seekHead(infoAt, tracksAt),
+      info,
+      voidElement,
+      tracks,
+    ].flat()
+  );
+  const probe: Probe = {
+    calls: [],
+    maxInFlight: 0,
+    async read(start, length) {
+      probe.calls.push({ start, length });
+      return bytes.slice(start, start + length);
+    },
+  };
+  return probe;
+}
+
 const deflated = (text: string) =>
   new Uint8Array(deflateSync(new TextEncoder().encode(text)));
 
@@ -214,7 +290,7 @@ describe('extractEmbeddedSubtitle', () => {
       read: () => Promise.reject(new Error('network down')),
     };
     await assert.rejects(
-      extractEmbeddedSubtitle(failing, 'spa'),
+      extractEmbeddedSubtitle(failing, { iso6392: 'spa' }),
       /network down/
     );
   });
@@ -296,7 +372,10 @@ describe('extractEmbeddedSubtitle', () => {
       zlibTrackFile([deflated('Hola'), new Uint8Array([1, 2, 3])]),
       { iso6392: 'spa' }
     );
-    assert.deepEqual(outcome, { kind: 'unsupported-encoding' });
+    assert.deepEqual(outcome, {
+      kind: 'unsupported-encoding',
+      durationMs: 1000,
+    });
   });
 
   it('extractsTheTrackWithThatNumber', async () => {
@@ -367,7 +446,23 @@ describe('readHeader', () => {
         return file.read(start, length);
       },
     });
+    assert.equal(header.durationMs, 1000);
     assert.equal(header.tracks.length, 1);
     assert.equal(reads, 1);
+  });
+
+  it('readHeaderReadsTracksThatTheHeadDoesNotHoldWhole', async () => {
+    // The first size leaves Tracks straddling the 64 KB boundary, the second past it
+    for (const voidBytes of [65_450, 70_000]) {
+      const reader = distantTracksFile(voidBytes);
+      const header = await readHeader(reader);
+      assert.equal(header.durationMs, 1000);
+      assert.deepEqual(
+        textTracks(header).map((t) => [t.number, t.language]),
+        [[1, 'spa']]
+      );
+      // Head, then Tracks' own header and body
+      assert.equal(reader.calls.length, 3);
+    }
   });
 });
