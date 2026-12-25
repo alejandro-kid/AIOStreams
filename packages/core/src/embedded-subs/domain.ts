@@ -5,6 +5,9 @@ import { languageToIso6392, normaliseLanguage } from '../utils/languages.js';
 
 export const MAX_EMBEDDED_SUB_TRACKS = 3;
 export const NOTICE_AFTER_MS = 75_000;
+export const MAX_TRACK_ENTRIES = 40;
+const MAX_DESCRIPTOR_LENGTH = 40;
+const UNKNOWN_LANGUAGE = 'Unknown';
 
 const NOTICE_TEXT =
   'Preparing embedded subtitles… select this subtitle track again in a few minutes.';
@@ -58,15 +61,18 @@ export function isEmbeddedSubsEligible(stream: ParsedStream): boolean {
 }
 
 /** MKV tags come as 639-2/B or /T, 639-1 or BCP47 with a region (es-419). */
-export function matchesLanguage(
-  trackLanguage: string,
-  iso6392: string
-): boolean {
+export function trackLanguage(language: string): SubtitleLanguage | undefined {
   // 639-2 with a region (spa-ES) isn't understood whole: fall back to its language part
-  const name =
-    normaliseLanguage(trackLanguage) ??
-    normaliseLanguage(trackLanguage.split(/[-_]/)[0]);
-  return !!name && languageToIso6392(toLanguageName(name)) === iso6392;
+  const normalised =
+    normaliseLanguage(language) ?? normaliseLanguage(language.split(/[-_]/)[0]);
+  if (!normalised) return undefined;
+  const name = toLanguageName(normalised);
+  const iso6392 = languageToIso6392(name);
+  return iso6392 ? { name, iso6392 } : undefined;
+}
+
+export function matchesLanguage(language: string, iso6392: string): boolean {
+  return trackLanguage(language)?.iso6392 === iso6392;
 }
 
 const TEXT_CODECS = new Set([
@@ -91,6 +97,76 @@ export function preferFullTrack<T extends { forced: boolean; name?: string }>(
     candidates.find((t) => !t.forced && !FORCED_NAME.test(t.name ?? '')) ??
     candidates[0]
   );
+}
+
+export interface TextTrack {
+  number: number;
+  language: string;
+  name?: string;
+  forced: boolean;
+}
+
+/** `iso6392` only on a main track; `group` only on a variant. */
+export interface TrackEntry {
+  track: number;
+  main: boolean;
+  languageName: string;
+  iso6392?: string;
+  group?: string;
+}
+
+/** The track that stands for a language. */
+export function mainTrack<T extends TextTrack>(
+  tracks: T[],
+  iso6392: string
+): T | undefined {
+  return preferFullTrack(
+    tracks.filter((t) => matchesLanguage(t.language, iso6392))
+  );
+}
+
+/** What tells a variant apart from its language's other tracks. */
+function descriptor(track: TextTrack, ordinal: number): string {
+  const name = track.name?.replace(/\s+/g, ' ').trim();
+  if (name) {
+    return [...name].slice(0, MAX_DESCRIPTOR_LENGTH).join('').trimEnd();
+  }
+  return track.forced ? 'Forced' : String(ordinal);
+}
+
+/** Menu entries in file order: one main track per known language, the rest as named variants. */
+export function describeTracks(tracks: TextTrack[]): TrackEntry[] {
+  const seen = new Map<string, number>();
+  const described = tracks.map((track) => {
+    const language = trackLanguage(track.language);
+    const languageName = language?.name ?? UNKNOWN_LANGUAGE;
+    // 1-based position among the tracks of its language
+    const ordinal = (seen.get(languageName) ?? 0) + 1;
+    seen.set(languageName, ordinal);
+    const main = !!language && mainTrack(tracks, language.iso6392) === track;
+    return {
+      track,
+      main,
+      languageName,
+      iso6392: language?.iso6392,
+      ordinal,
+      label: `${languageName} – ${descriptor(track, ordinal)}`,
+    };
+  });
+
+  const labelUses = new Map<string, number>();
+  for (const { main, label } of described) {
+    if (!main) labelUses.set(label, (labelUses.get(label) ?? 0) + 1);
+  }
+
+  return described
+    .slice(0, MAX_TRACK_ENTRIES)
+    .map(({ track, main, languageName, iso6392, ordinal, label }) => {
+      const entry = { track: track.number, main, languageName };
+      if (main) return { ...entry, iso6392 };
+      const suffix = labelUses.get(label)! > 1 ? ` ${ordinal}` : '';
+      return { ...entry, group: `${label}${suffix} (embedded)` };
+    });
 }
 
 /** The displayed text of one subtitle block. */

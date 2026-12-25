@@ -5,8 +5,11 @@ import { constants } from '../utils/index.js';
 import {
   blockText,
   cuesFromBlocks,
+  describeTracks,
   isCueIndexComplete,
   isEmbeddedSubsEligible,
+  mainTrack,
+  MAX_TRACK_ENTRIES,
   matchesLanguage,
   messageSrt,
   noticeSrt,
@@ -178,5 +181,133 @@ describe('embedded-subs domain', () => {
     assert.equal(preferFullTrack([forced, named, signs, full]), full);
     assert.equal(preferFullTrack([forced, named]), forced);
     assert.equal(preferFullTrack([]), undefined);
+  });
+});
+
+describe('tracks to entries', () => {
+  const track = (
+    number: number,
+    language: string,
+    over: { name?: string; forced?: boolean } = {}
+  ) => ({ number, language, forced: false, ...over });
+  const groups = (tracks: ReturnType<typeof track>[]) =>
+    describeTracks(tracks).map((e) => e.group);
+
+  it('oneTrackPerLanguageAreAllMain', () => {
+    const entry = (number: number, languageName: string, iso6392: string) => ({
+      track: number,
+      main: true,
+      languageName,
+      iso6392,
+    });
+    assert.deepEqual(
+      describeTracks([track(2, 'spa'), track(3, 'eng'), track(4, 'fre')]),
+      [
+        entry(2, 'Spanish', 'spa'),
+        entry(3, 'English', 'eng'),
+        entry(4, 'French', 'fra'),
+      ]
+    );
+  });
+
+  it('secondTrackOfALanguageIsAVariantNamedAfterItsTrackName', () => {
+    assert.deepEqual(
+      describeTracks([track(2, 'spa'), track(3, 'es-419', { name: 'Latino' })]),
+      [
+        { track: 2, main: true, languageName: 'Spanish', iso6392: 'spa' },
+        {
+          track: 3,
+          main: false,
+          languageName: 'Spanish',
+          group: 'Spanish \u2013 Latino (embedded)',
+        },
+      ]
+    );
+  });
+
+  it('fullTrackIsMainEvenWhenTheForcedOneComesFirst', () => {
+    const out = describeTracks([
+      track(2, 'eng', { forced: true }),
+      track(3, 'eng'),
+    ]);
+    assert.deepEqual(
+      out.map((e) => e.main),
+      [false, true]
+    );
+    assert.equal(out[0].group, 'English – Forced (embedded)');
+  });
+
+  it('unnamedVariantUsesItsOrdinal', () => {
+    assert.deepEqual(groups([track(2, 'eng'), track(3, 'eng')]), [
+      undefined,
+      'English – 2 (embedded)',
+    ]);
+  });
+
+  it('repeatedDescriptorsGetTheOrdinal', () => {
+    assert.deepEqual(
+      groups([
+        track(2, 'eng'),
+        track(3, 'eng', { name: 'Signs' }),
+        track(4, 'eng', { name: 'Signs' }),
+      ]),
+      [
+        undefined,
+        'English – Signs 2 (embedded)',
+        'English – Signs 3 (embedded)',
+      ]
+    );
+  });
+
+  it('unknownLanguageIsNeverMain', () => {
+    assert.deepEqual(describeTracks([track(2, 'und'), track(3, '')]), [
+      {
+        track: 2,
+        main: false,
+        languageName: 'Unknown',
+        group: 'Unknown – 1 (embedded)',
+      },
+      {
+        track: 3,
+        main: false,
+        languageName: 'Unknown',
+        group: 'Unknown – 2 (embedded)',
+      },
+    ]);
+  });
+
+  it('descriptorIsSanitised', () => {
+    const long = `${'a'.repeat(20)}\n ${'b'.repeat(179)}`;
+    assert.deepEqual(
+      groups([
+        track(2, 'eng'),
+        track(3, 'eng', { name: long }),
+        track(4, 'eng', { name: '   ' }),
+      ]),
+      [
+        undefined,
+        `English – ${'a'.repeat(20)} ${'b'.repeat(19)} (embedded)`,
+        'English – 3 (embedded)',
+      ]
+    );
+  });
+
+  it('capsAtMaxTrackEntries', () => {
+    const many = Array.from({ length: 60 }, (_, i) => track(i + 2, 'eng'));
+    assert.equal(MAX_TRACK_ENTRIES, 40);
+    assert.equal(describeTracks(many).length, 40);
+  });
+
+  it('mainTrackMatchesWhatExtractionPicks', () => {
+    const tracks = [
+      track(2, 'spa', { name: 'Forzados' }),
+      track(3, 'spa-ES'),
+      track(4, 'eng'),
+    ];
+    const main = describeTracks(tracks).find(
+      (e) => e.main && e.iso6392 === 'spa'
+    );
+    assert.equal(mainTrack(tracks, 'spa')?.number, 3);
+    assert.equal(main?.track, 3);
   });
 });
