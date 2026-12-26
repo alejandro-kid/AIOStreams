@@ -41,6 +41,8 @@ import {
   RequestOptions,
   DistributedLock,
   requestLockType,
+  nextTurn,
+  turnSpent,
 } from '../utils/index.js';
 import { Preset, PresetManager } from '../presets/index.js';
 import {
@@ -390,10 +392,13 @@ export class Wrapper {
     const parser = new (this.preset.getParser())(this.addon);
     let invalidateCache: boolean = false;
     try {
-      const parsedStreams = streams
-        .flatMap((stream: Stream) => parser.parse(stream))
-        .filter((stream: any) => !stream.skip);
-      if (parsedStreams.every((stream) => 'skip' in stream || stream.error)) {
+      const parsedStreams: ParsedStream[] = [];
+      for (const stream of streams) {
+        if (turnSpent()) await nextTurn();
+        const parsed = parser.parse(stream);
+        if (!('skip' in parsed)) parsedStreams.push(parsed);
+      }
+      if (parsedStreams.every((stream) => stream.error)) {
         invalidateCache = true;
       }
       logger.debug(
@@ -404,7 +409,7 @@ export class Wrapper {
         },
         'parsed streams'
       );
-      return parsedStreams as ParsedStream[];
+      return parsedStreams;
     } catch (error) {
       invalidateCache = true;
       throw error;
@@ -485,7 +490,6 @@ export class Wrapper {
       this.addon.preset.type,
       this.manifestUrl
     );
-    const hit = { fromCache: false };
     const meta: Meta = await this.makeResourceRequest(
       'meta',
       { type, id },
@@ -499,31 +503,25 @@ export class Wrapper {
         id,
         headers: this.addon.headers,
         options: this.addon.preset.options,
-      }),
-      hit
+      })
     );
-    /*
-     * A cached meta was validated on the way in, so the schema is not re-run
-     * over every episode. Metas carrying per-video streams still take the full
-     * path: those streams are cached unparsed.
-     */
-    if (hit.fromCache && !meta.videos?.some((v) => v.streams?.length)) {
+    if (!meta.videos?.some((v) => v.streams?.length)) {
       return meta as ParsedMeta;
     }
-    // parse streams in meta.videos.streams if present
     const parser = new (this.preset.getParser())(this.addon);
-    if (meta.videos) {
-      meta.videos = meta.videos.map((video) => {
-        const parsedStreams = video.streams
-          ?.map((stream) => parser.parse(stream))
-          .filter((stream) => ('skip' in stream ? !stream.skip : true));
-        if (parsedStreams) {
-          video.streams = parsedStreams as ParsedStream[];
-        }
-        return video;
-      });
-    }
-    return ParsedMetaSchema.parse(meta);
+    return ParsedMetaSchema.parse({
+      ...meta,
+      videos: meta.videos.map((video) =>
+        video.streams
+          ? {
+              ...video,
+              streams: video.streams
+                .map((stream) => parser.parse(stream))
+                .filter((stream) => ('skip' in stream ? !stream.skip : true)),
+            }
+          : video
+      ),
+    });
   }
 
   async getSubtitles(
@@ -655,8 +653,6 @@ export class Wrapper {
     cacheTtl: number;
     shouldCache?: (data: T) => boolean;
     bypassCache?: boolean;
-    /** Set to true when the value came from the cache rather than upstream. */
-    hit?: { fromCache: boolean };
   }): Promise<T> {
     const {
       requestFn,
@@ -667,7 +663,6 @@ export class Wrapper {
       cacheTtl,
       shouldCache,
       bypassCache,
-      hit,
     } = options;
 
     let doBackground = appConfig.resources.background.enabled && cacher;
@@ -681,7 +676,6 @@ export class Wrapper {
           { addon: this.getAddonName(this.addon), resource: resourceName },
           'returning cached resource'
         );
-        if (hit) hit.fromCache = true;
         return cached;
       }
     }
@@ -758,8 +752,7 @@ export class Wrapper {
     validator: (data: unknown) => T,
     cacher: Cache<string, T> | undefined,
     cacheTtl: number,
-    cacheKey?: string,
-    hit?: { fromCache: boolean }
+    cacheKey?: string
   ) {
     const { type, id, extras } = params;
     const url = this.buildResourceUrl(resource, type, id, extras);
@@ -808,7 +801,6 @@ export class Wrapper {
         cacheTtl,
         shouldCache: (data: T) =>
           resource !== 'stream' || (Array.isArray(data) && data.length > 0),
-        hit,
       });
       const count = this.resultCountOf(data);
       track({
